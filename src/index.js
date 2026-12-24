@@ -194,10 +194,12 @@ async function onUpdate(env,update) {
     await schedulePunisher(env,chat,now(),m.message_id);
   }
 }
-async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600) {
-  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{authorization:`Bearer ${env.OPENAI_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:env.OPENAI_MODEL||'gpt-6-luna',instructions,input,text:format?{format}:undefined,store:false,max_output_tokens:maxTokens}),signal:AbortSignal.timeout(90000)});
+async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600, moderateOutput=false) {
+  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{authorization:`Bearer ${env.OPENAI_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:env.OPENAI_MODEL||'gpt-6-luna',instructions,input,text:format?{format}:undefined,moderation:moderateOutput?{model:'omni-moderation-latest'}:undefined,store:false,max_output_tokens:maxTokens}),signal:AbortSignal.timeout(90000)});
   if(!r.ok)throw new Error(`OpenAI HTTP ${r.status}`);
-  const j=await r.json(); const text=(j.output||[]).flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n').trim();
+  const j=await r.json();
+  if(moderateOutput && (j.moderation?.output?.type!=='moderation_result'||j.moderation.output.flagged!==false))throw new Error('Output not cleared');
+  const text=(j.output||[]).flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n').trim();
   if(!text)throw new Error('Empty model response');return text;
 }
 async function createSummary(env,job) {
@@ -246,6 +248,8 @@ async function runJob(env,job){
     WHERE ?='host' AND jobs.status='processing' AND jobs.updated_at<=excluded.updated_at-?
   `,job.id,started,job.kind,HOST_LEASE).run();
   if(!changes(claimed)){
+    // Optional rare jokes have no promised delivery: skip abandoned claims rather
+    // than replay paid generation or send a potentially duplicate unsolicited reply.
     if(job.kind!=='host')return;
     const active=await q(env,"SELECT updated_at FROM jobs WHERE id=? AND status='processing'",job.id).first();
     if(active)return {delaySeconds:Math.max(1,active.updated_at+HOST_LEASE-now())};

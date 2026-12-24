@@ -442,12 +442,13 @@ function punisherFixture(t){
   t.mock.method(Math,'random',()=>0);
   const f=hostFixture(t), original=globalThis.fetch;
   f.response={message_id:602,reply:'Приговор: до завтра разговаривать только загадками.'};
+  f.moderation={output:{type:'moderation_result',flagged:false}};
   t.mock.method(globalThis,'fetch',async(url,req)=>{
     const p=url.includes('openai.com')?JSON.parse(req.body):null;
     if(p?.text?.format?.name!=='punisher_reply')return original(url,req);
     f.ai.push(p);
     await f.duringRare?.();
-    return f.rareFailure?new Response('{}',{status:429}):Response.json({output:[{content:[{type:'output_text',text:JSON.stringify(f.response)}]}]});
+    return f.rareFailure?new Response('{}',{status:429}):Response.json({moderation:f.moderation,output:[{content:[{type:'output_text',text:JSON.stringify(f.response)}]}]});
   });
   f.arm=async()=>{
     await onUpdate(f.env,f.update('Обычная реплика',{id:601}));
@@ -475,6 +476,7 @@ test('rare character is not summonable; random interval, one bounded group reply
   assert.equal(f.ai.length,0);
   await runJob(f.env,job);await runJob(f.env,job);
   assert.equal(f.ai.length,1);assert.equal(f.ai[0].store,false);
+  assert.deepEqual(f.ai[0].moderation,{model:'omni-moderation-latest'});
   const items=JSON.parse(f.ai[0].input);
   assert.ok(items.length>=5&&items.length<=30);
   assert.ok(items.every(x=>!('author' in x)&&!('user_id' in x)&&x.text.length<=400));
@@ -527,4 +529,18 @@ test('rare character next eligible time never exceeds three days',async t=>{
   assert.equal(f.queue.length,0);
   await schedulePunisher(f.env,group,due,3);
   assert.equal(f.queue.length,1);
+});
+
+
+for(const moderation of [undefined,{output:{type:'error',message:'unavailable'}},{output:{type:'moderation_result',flagged:true}}])test('rare character skips output if moderation flags it or does not return a result',async t=>{
+  const f=punisherFixture(t);await f.arm();f.moderation=moderation;
+  await runJob(f.env,await f.trigger());
+  assert.equal(f.ai.length,1);assert.equal(f.sent.length,0);
+});
+
+for(const status of ['processing','delivering'])test('rare character deliberately skips abandoned '+status+' jobs rather than replaying unsolicited replies',async t=>{
+  const f=punisherFixture(t);await f.arm();const body=await f.trigger();
+  f.db.prepare('INSERT INTO jobs VALUES(?,?,?)').run(body.id,status,now()-200);
+  await runJob(f.env,body);await runJob(f.env,body);
+  assert.equal(f.sent.length+f.ai.length,0);
 });

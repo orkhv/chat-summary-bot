@@ -42,7 +42,7 @@ export async function punisherReply(env,job,summarize) {
   if(candidates.length<5)return empty();
   let result;
   try {
-    result=JSON.parse(await summarize(env,JSON.stringify(candidates),PUNISHER_PROMPT,candidatesFormat,512));
+    result=JSON.parse(await summarize(env,JSON.stringify(candidates),PUNISHER_PROMPT,candidatesFormat,512,true));
   } catch { return empty(); } // No retries or visible errors for an optional joke.
   if(!Number.isSafeInteger(result?.message_id)||!candidates.some(m=>m.id===result.message_id)||typeof result.reply!=='string')return empty();
   const reply=result.reply.trim();
