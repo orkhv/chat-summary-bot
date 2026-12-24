@@ -4,6 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import bot,{onUpdate,runJob,scheduled,splitText} from '../src/index.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
+import {SUMMON_PROMPT} from '../prompts/summon.js';
 import {REPLIES} from '../prompts/replies.js';
 import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const now=()=>Math.floor(Date.now()/1000);
@@ -543,4 +544,120 @@ for(const status of ['processing','delivering'])test('rare character deliberatel
   f.db.prepare('INSERT INTO jobs VALUES(?,?,?)').run(body.id,status,now()-200);
   await runJob(f.env,body);await runJob(f.env,body);
   assert.equal(f.sent.length+f.ai.length,0);
+});
+
+function summonFixture(t){
+  const friday=Date.parse('2026-12-25T14:00:00Z'); // Friday 17:00 MSK
+  t.mock.method(Date,'now',()=>friday);
+  t.mock.method(Math,'random',()=>0);
+  const f=fixture(t), original=globalThis.fetch;
+  f.summonMember={status:'member',user:{id:Number(recipient),first_name:'Тест <&>'}};
+  let generated=0;
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    const p=JSON.parse(req.body);
+    if(url.endsWith('/getChatMember')&&String(p.user_id)===recipient)
+      return Response.json({ok:true,result:f.summonMember});
+    if(url.includes('openai.com')&&p.instructions===SUMMON_PROMPT){
+      f.ai.push(p);await f.duringSummon?.();
+      return Response.json({moderation:{output:{type:'moderation_result',flagged:false}},output:[{content:[{type:'output_text',text:f.summonText??`Призыв ${++generated}: {name}, выходи из сумрака!`}]}]});
+    }
+    return original(url,req);
+  });
+  // Keep the other rare character's timer in the future unless a test explicitly enables it.
+  f.db.prepare('INSERT INTO throttles VALUES(?,?)').run(`${group}:punisher_next`,Math.floor(friday/1000)+365*86400);
+  f.time=(days,hour=17,minute=0)=>friday+days*86400000+(hour-17)*3600000+minute*60000;
+  let id=7000;
+  f.day=async(days,hour=17,minute=0)=>{
+    Date.now.mock.mockImplementation(()=>f.time(days,hour,minute));
+    await onUpdate(f.env,f.update('Обычная активность',{id:id++}));
+  };
+  f.activity=(days,hour=17,minute=0)=>{
+    Date.now.mock.mockImplementation(()=>f.time(days,hour,minute));
+    for(let i=0;i<4;i++)f.db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?)').run(group,id++,now()-60-i,'Участник','Событие чата',null);
+  };
+  return f;
+}
+
+test('weekday ritual waits for observation, tags configured recipient once in an active chat and skips weekends', async t=>{
+  const f=summonFixture(t);
+  f.activity(0);await f.day(0);assert.equal(f.sent.length+f.ai.length,0);
+  for(const days of [1,2]){f.activity(days);await f.day(days);}
+  assert.equal(f.sent.length+f.ai.length,0);
+  f.activity(3);await f.day(3);await f.day(3);
+  assert.equal(f.sent.length,1);assert.equal(f.ai.length,1);assert.equal(f.queue.length,0);
+  assert.doesNotMatch(f.ai[0].input,/Тест|9002|Событие чата/);
+  const msg=f.sent[0],entity=msg.entities[0];
+  assert.equal(msg.chat_id,group);assert.match(msg.text,/Призыв 1:/);
+  assert.equal(msg.text.slice(entity.offset,entity.offset+entity.length),'Тест <&>');
+  assert.equal(entity.url,`tg://user?id=${recipient}`);assert.equal(msg.parse_mode,undefined);
+  for(const days of [4,5,7]){f.activity(days);await f.day(days);}
+  assert.equal(f.sent.length,1);assert.equal(f.ai.length,1);
+  f.activity(10);await f.day(10);assert.equal(f.sent.length,2);assert.equal(f.ai.length,2);
+  assert.match(f.ai[1].input,/Призыв 1:/);
+  assert.notEqual(f.sent[0].text,f.sent[1].text);
+});
+
+test('weekday ritual skips if recipient spoke recently or no group activity',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  await f.day(3);assert.equal(f.sent.length+f.ai.length,0);
+  f.activity(4);await onUpdate(f.env,f.update('Я на связи',{user:recipient,id:9003,date:now()-1}));
+  await f.day(4);assert.equal(f.sent.length+f.ai.length,0);
+  f.activity(5);await f.day(5);assert.equal(f.sent.length,1);
+});
+
+test('weekday ritual skips a recipient no longer in group and does not roll twice per slot',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  f.activity(3);f.summonMember.status='left';await f.day(3);assert.equal(f.sent.length+f.ai.length,0);
+  f.summonMember.status='member';await f.day(3);assert.equal(f.sent.length+f.ai.length,0);
+  f.activity(4);let rolls=0;Math.random.mock.mockImplementation(()=>rolls++===0?0:0.9);await f.day(4);
+  Math.random.mock.mockImplementation(()=>0);await f.day(4);assert.equal(f.sent.length+f.ai.length,0);
+  f.activity(5);await f.day(5);assert.equal(f.sent.length,1);
+});
+
+test('weekday ritual respects the whole digest blackout and evening boundaries',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  for(const [h,m] of [[15,59],[19,30],[20,0],[20,29]]){f.activity(3,h,m);await f.day(3,h,m);assert.equal(f.sent.length+f.ai.length,0);}
+  f.activity(3,20,30);await f.day(3,20,30);assert.equal(f.sent.length,1);
+  f.activity(10,22,0);await f.day(10,22,0);assert.equal(f.sent.length,1);assert.equal(f.ai.length,1);
+});
+
+test('weekday ritual aborts without sending if generation crosses into blackout',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  f.activity(3,19,29);f.duringSummon=()=>Date.now.mock.mockImplementation(()=>f.time(3,19,30));
+  await f.day(3,19,29);assert.equal(f.ai.length,1);assert.equal(f.sent.length,0);
+});
+
+test('other rare character and summon cannot initiate together',async t=>{
+  const f=summonFixture(t);await f.day(0);f.activity(3);
+  f.db.prepare('UPDATE throttles SET at=? WHERE scope=?').run(now(),`${group}:punisher_next`);
+  await f.day(3);await f.day(3);
+  assert.equal(f.queue.length,1);assert.equal(f.queue[0].kind,'punisher');assert.equal(f.sent.length+f.ai.length,0);
+});
+
+test('only the configured recipient in the configured group updates the last-activity marker; older updates cannot move it back',async t=>{
+  const f=summonFixture(t);
+  await onUpdate(f.env,f.update('Привет',{user:recipient,id:9101,chat:'-88'}));
+  await onUpdate(f.env,f.update('Привет',{user:recipient,id:9102,private:true}));
+  await onUpdate(f.env,f.update('Привет',{user:'444',id:9103}));
+  const seen=()=>f.db.prepare('SELECT value FROM settings WHERE key LIKE ?').get('%:summon_seen:%');
+  assert.equal(seen(),undefined);
+  await onUpdate(f.env,f.update('Привет',{user:recipient,id:9104,date:now()-1}));
+  await onUpdate(f.env,f.update('Старое сообщение',{user:recipient,id:9105,date:now()-100}));
+  assert.equal(Number(seen().value),now()-1);
+});
+
+test('summon skips a repeated phrase, refuses malformed mention, and never sends chat contents to the model',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  f.summonText='{name}, выходи из сумрака!';
+  f.activity(3);await f.day(3);assert.equal(f.sent.length,1);
+  f.activity(10);await f.day(10);assert.equal(f.ai.length,2);assert.equal(f.sent.length,1);
+  f.summonText='Текст без плейсхолдера';f.activity(17);await f.day(17);assert.equal(f.ai.length,3);assert.equal(f.sent.length,1);
+  f.summonText='Дважды {name} {name}';f.activity(24);await f.day(24);assert.equal(f.ai.length,4);assert.equal(f.sent.length,1);
+  assert.ok(f.ai.every(x=>!(/Тест|9002|Событие чата/.test(x.input))));
+});
+
+test('recipient returning during generation suppresses the invitation',async t=>{
+  const f=summonFixture(t);await f.day(0);f.activity(3);
+  f.duringSummon=()=>onUpdate(f.env,f.update('Я уже тут',{id:9900,user:recipient,date:now()}));
+  await f.day(3);assert.equal(f.ai.length,1);assert.equal(f.sent.length,0);
 });

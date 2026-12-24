@@ -1,3 +1,4 @@
+import {recordRecipientActivity, maybeSummon} from './summon.js';
 import {schedulePunisher, punisherReply, PUNISHER_TTL} from './punisher.js';
 import {addressed, hostReply, reaction, uploadPhoto} from './host.js';
 import {PERSONALITY} from '../prompts/host.js';
@@ -158,6 +159,11 @@ async function onUpdate(env,update) {
   if(!['group','supergroup'].includes(m.chat.type))return;
   if(!groupId(env)) { if(!edited && cmd==='id') await send(env,chat,`ID этого чата: ${chat}. Передай его администратору бота.`); return; }
   if(chat!==groupId(env))return;
+  const recipient=recipientId(env);
+  if(!edited && !m.sender_chat && recipient && val(m.from.id)===recipient && Number.isInteger(m.date) &&
+      m.date<=now() && m.date>=now()-RETAIN){
+    await recordRecipientActivity(env,chat,recipient,m.date);
+  }
   if(!edited && cmd==='id') {await send(env,chat,`ID этого чата: ${chat}`);return;}
   if(!edited && (cmd==='daily_on'||cmd==='daily_off')) {
     if(!await admin(env,m)){await send(env,chat,REPLIES.adminOnly);return;}
@@ -191,7 +197,13 @@ async function onUpdate(env,update) {
   // direct mention, forwarded message or reaction can intentionally summon it.
   if(!edited && text && !text.startsWith('/') && freshMessage(m) && !addressed(m,username(env)) &&
       !mentioned(text,env) && !reaction(text) && Math.random()<1/16){
-    await schedulePunisher(env,chat,now(),m.message_id);
+    const triggered=await schedulePunisher(env,chat,now(),m.message_id);
+    // Never initiate two rare events from the same chat message; the summon has
+    // its own weekday window with a blackout around the 20:00 digest.
+    if(!triggered){
+      try { await maybeSummon(env,chat,recipient,now(),tg,summarize); }
+      catch { console.warn('Weekday summon unavailable'); }
+    }
   }
 }
 async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600, moderateOutput=false) {

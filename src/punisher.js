@@ -1,3 +1,4 @@
+import {reserveRareEvent} from './rare.js';
 import {PUNISHER_PROMPT} from '../prompts/punisher.js';
 
 const DAY = 86400;
@@ -12,13 +13,15 @@ export async function schedulePunisher(env, group, end, messageId) {
   const scope = `${group}:punisher_next`;
   const next = end + DAY + Math.floor(Math.random() * (2 * DAY + 1));
   const initial = await env.DB.prepare('INSERT OR IGNORE INTO throttles(scope,at) VALUES(?,?)').bind(scope,next).run();
-  if(initial.meta?.changes) return;
+  if(initial.meta?.changes) return false;
   const claim = await env.DB.prepare('UPDATE throttles SET at=? WHERE scope=? AND at<=?').bind(next,scope,end).run();
-  if(!claim.meta?.changes) return;
+  if(!claim.meta?.changes) return false;
+  if(!await reserveRareEvent(env,group,end))return true;
   // Fail closed after a queue error: never create a second surprise if delivery was uncertain.
   try {
     await env.JOBS.send({kind:'punisher',id:`punisher:${group}:${end}`,group,target:group,end,messageId});
   } catch { console.warn('Rare character unavailable'); }
+  return true;
 }
 
 const candidatesFormat = {type:'json_schema',name:'punisher_reply',strict:true,schema:{
