@@ -1,3 +1,4 @@
+import {schedulePunisher, punisherReply, PUNISHER_TTL} from './punisher.js';
 import {addressed, hostReply, reaction, uploadPhoto} from './host.js';
 import {PERSONALITY} from '../prompts/host.js';
 import {WEEKLY, weeklyJob, weeklySummary} from './weekly.js';
@@ -186,11 +187,19 @@ async function onUpdate(env,update) {
     }
   }
   if(!text.startsWith('/'))await store(env,m);
+  // Check only on a small random sample of fresh ordinary text. No command,
+  // direct mention, forwarded message or reaction can intentionally summon it.
+  if(!edited && text && !text.startsWith('/') && freshMessage(m) && !addressed(m,username(env)) &&
+      !mentioned(text,env) && !reaction(text) && Math.random()<1/16){
+    await schedulePunisher(env,chat,now(),m.message_id);
+  }
 }
-async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600) {
-  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{authorization:`Bearer ${env.OPENAI_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:env.OPENAI_MODEL||'gpt-6-luna',instructions,input,text:format?{format}:undefined,store:false,max_output_tokens:maxTokens}),signal:AbortSignal.timeout(90000)});
+async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600, moderateOutput=false) {
+  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{authorization:`Bearer ${env.OPENAI_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:env.OPENAI_MODEL||'gpt-6-luna',instructions,input,text:format?{format}:undefined,moderation:moderateOutput?{model:'omni-moderation-latest'}:undefined,store:false,max_output_tokens:maxTokens}),signal:AbortSignal.timeout(90000)});
   if(!r.ok)throw new Error(`OpenAI HTTP ${r.status}`);
-  const j=await r.json(); const text=(j.output||[]).flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n').trim();
+  const j=await r.json();
+  if(moderateOutput && (j.moderation?.output?.type!=='moderation_result'||j.moderation.output.flagged!==false))throw new Error('Output not cleared');
+  const text=(j.output||[]).flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n').trim();
   if(!text)throw new Error('Empty model response');return text;
 }
 async function createSummary(env,job) {
@@ -214,6 +223,10 @@ async function targets(env,job) {
     return job.target===job.group && Number.isSafeInteger(job.messageId) && job.messageId>0 &&
       job.id===`host:${job.group}:${job.messageId}` && job.end>=now()-300 && await hostEnabled(env) ? [job.group] : [];
   }
+  if(job.kind==='punisher'){
+    return job.target===job.group && Number.isSafeInteger(job.messageId) && job.messageId>0 &&
+      job.id===`punisher:${job.group}:${job.end}` && job.end>=now()-PUNISHER_TTL ? [job.group] : [];
+  }
   if(job.kind==='weekly'){
     const expected=weeklyJob(groupId(env),job.end);
     return expected && job.id===expected.id && job.target===expected.target ? [expected.target] : [];
@@ -235,6 +248,8 @@ async function runJob(env,job){
     WHERE ?='host' AND jobs.status='processing' AND jobs.updated_at<=excluded.updated_at-?
   `,job.id,started,job.kind,HOST_LEASE).run();
   if(!changes(claimed)){
+    // Optional rare jokes have no promised delivery: skip abandoned claims rather
+    // than replay paid generation or send a potentially duplicate unsolicited reply.
     if(job.kind!=='host')return;
     const active=await q(env,"SELECT updated_at FROM jobs WHERE id=? AND status='processing'",job.id).first();
     if(active)return {delaySeconds:Math.max(1,active.updated_at+HOST_LEASE-now())};
@@ -244,6 +259,7 @@ async function runJob(env,job){
   let summary;
   try {
     summary=job.kind==='host' ? await hostReply(env,job,summarize)
+      : job.kind==='punisher' ? await punisherReply(env,job,summarize)
       : job.kind==='weekly' ? await weeklySummary(env,job,summarize,await hostEnabled(env))
       : await createSummary(env,job);
   } catch(err) {
@@ -260,7 +276,7 @@ async function runJob(env,job){
   for(const dest of dests.filter(d=>current.includes(d))){
     if(summary.empty && job.kind!=='manual')continue;
     try{
-      if(job.kind==='host')await tg(env,'sendMessage',{chat_id:dest,text:summary.text,reply_parameters:{message_id:job.messageId},link_preview_options:{is_disabled:true}});
+      if(job.kind==='host'||job.kind==='punisher')await tg(env,'sendMessage',{chat_id:dest,text:summary.text,reply_parameters:{message_id:job.kind==='punisher'?summary.messageId:job.messageId,allow_sending_without_reply:false},link_preview_options:{is_disabled:true}});
       else await send(env,dest,summary.text);
     }catch{failed=true;console.warn('Summary delivery failed');}
   }

@@ -435,3 +435,112 @@ for(const fails of [false,true])test('late worker cannot send or delete a newer 
   assert.equal(f.sent.length,0);
   assert.deepEqual({...f.db.prepare('SELECT * FROM jobs').get()},{id:job.id,status:'processing',updated_at:newer});
 });
+
+function punisherFixture(t){
+  const start=Date.now();
+  t.mock.method(Date,'now',()=>start);
+  t.mock.method(Math,'random',()=>0);
+  const f=hostFixture(t), original=globalThis.fetch;
+  f.response={message_id:602,reply:'Приговор: до завтра разговаривать только загадками.'};
+  f.moderation={output:{type:'moderation_result',flagged:false}};
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    const p=url.includes('openai.com')?JSON.parse(req.body):null;
+    if(p?.text?.format?.name!=='punisher_reply')return original(url,req);
+    f.ai.push(p);
+    await f.duringRare?.();
+    return f.rareFailure?new Response('{}',{status:429}):Response.json({moderation:f.moderation,output:[{content:[{type:'output_text',text:JSON.stringify(f.response)}]}]});
+  });
+  f.arm=async()=>{
+    await onUpdate(f.env,f.update('Обычная реплика',{id:601}));
+    assert.equal(f.queue.length,0);
+    const next=f.db.prepare('SELECT at FROM throttles WHERE scope LIKE ?').get('%:punisher_next').at;
+    assert.equal(next,Math.floor(start/1000)+86400);
+    Date.now.mock.mockImplementation(()=>start+86400000-60000);
+    for(let id=602;id<=607;id++)await onUpdate(f.env,f.update(`Обычная реплика ${id}`,{id}));
+    assert.equal(f.queue.length,0);
+    Date.now.mock.mockImplementation(()=>start+86400000);
+  };
+  f.trigger=async()=>{await Promise.all([onUpdate(f.env,f.update('Сюжет повернул',{id:608})),onUpdate(f.env,f.update('Ох уж эти планы',{id:609}))]);assert.equal(f.queue.length,1);return f.queue[0];};
+  return f;
+}
+
+test('rare character is not summonable; random interval, one bounded group reply and required heading',async t=>{
+  const f=punisherFixture(t);await f.arm();
+  await onUpdate(f.env,f.update('/punisher',{id:608}));
+  await onUpdate(f.env,f.update('Посторонняя группа',{id:609,chat:'-88'}));
+  assert.equal(f.queue.length,0);
+  const job=await f.trigger();
+  assert.equal(job.kind,'punisher');assert.equal(f.ai.length,0);
+  assert.doesNotMatch(JSON.stringify(job),/реплика|Сюжет/);
+  for(const forged of [{target:recipient},{group:'-88'},{id:'invalid'},{end:now()-301}])await runJob(f.env,{...job,...forged});
+  assert.equal(f.ai.length,0);
+  await runJob(f.env,job);await runJob(f.env,job);
+  assert.equal(f.ai.length,1);assert.equal(f.ai[0].store,false);
+  assert.deepEqual(f.ai[0].moderation,{model:'omni-moderation-latest'});
+  const items=JSON.parse(f.ai[0].input);
+  assert.ok(items.length>=5&&items.length<=30);
+  assert.ok(items.every(x=>!('author' in x)&&!('user_id' in x)&&x.text.length<=400));
+  assert.doesNotMatch(f.ai[0].input,/Посторонняя|\/punisher/);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].text,'Анальный каратель\n\n'+f.response.reply);
+  assert.deepEqual(f.sent[0].reply_parameters,{message_id:602,allow_sending_without_reply:false});
+  await onUpdate(f.env,f.update('Еще одна реплика',{id:611}));
+  assert.equal(f.queue.length,1);
+});
+
+for(const response of [{message_id:0,reply:''},{message_id:999999,reply:'Неизвестный ответ'},{message_id:602,reply:'@other_bot /command'},{message_id:602,reply:'https://example.invalid'}])test('rare character skips empty, invented target or unsafe output '+response.message_id+response.reply,async t=>{
+  const f=punisherFixture(t);await f.arm();f.response=response;
+  await runJob(f.env,await f.trigger());
+  assert.equal(f.sent.length,0);assert.equal(f.ai.length,1);
+});
+
+test('rare character is independent of host mode and its switches',async t=>{
+  const f=punisherFixture(t);await f.arm();const job=await f.trigger();
+  f.duringRare=async()=>{
+    await onUpdate(f.env,f.update('/host_on',{id:701}));
+    await onUpdate(f.env,f.update('/host_off',{id:702}));
+  };
+  await runJob(f.env,job);
+  assert.equal(f.ai.length,1);
+  assert.equal(f.sent.filter(x=>x.text.startsWith('Анальный каратель')).length,1);
+});
+
+test('rare character stays quiet when insufficient context or model unavailable',async t=>{
+  const f=punisherFixture(t);await f.arm();const job=await f.trigger();
+  f.db.prepare('DELETE FROM messages WHERE message_id<608').run();
+  await runJob(f.env,job);assert.equal(f.ai.length,0);assert.equal(f.sent.length,0);
+});
+
+test('rare character does not retry failed generation',async t=>{
+  const f=punisherFixture(t);await f.arm();f.rareFailure=true;
+  const job=await f.trigger();await runJob(f.env,job);await runJob(f.env,job);
+  assert.equal(f.ai.length,1);assert.equal(f.sent.length,0);
+});
+
+test('rare character next eligible time never exceeds three days',async t=>{
+  const {schedulePunisher}=await import('../src/punisher.js');
+  const f=fixture(t), end=now();
+  t.mock.method(Math,'random',()=>1-Number.EPSILON);
+  await schedulePunisher(f.env,group,end,1);
+  const due=f.db.prepare('select at from throttles').get().at;
+  assert.equal(due,end+3*86400);
+  assert.equal(f.queue.length,0);
+  await schedulePunisher(f.env,group,due-1,2);
+  assert.equal(f.queue.length,0);
+  await schedulePunisher(f.env,group,due,3);
+  assert.equal(f.queue.length,1);
+});
+
+
+for(const moderation of [undefined,{output:{type:'error',message:'unavailable'}},{output:{type:'moderation_result',flagged:true}}])test('rare character skips output if moderation flags it or does not return a result',async t=>{
+  const f=punisherFixture(t);await f.arm();f.moderation=moderation;
+  await runJob(f.env,await f.trigger());
+  assert.equal(f.ai.length,1);assert.equal(f.sent.length,0);
+});
+
+for(const status of ['processing','delivering'])test('rare character deliberately skips abandoned '+status+' jobs rather than replaying unsolicited replies',async t=>{
+  const f=punisherFixture(t);await f.arm();const body=await f.trigger();
+  f.db.prepare('INSERT INTO jobs VALUES(?,?,?)').run(body.id,status,now()-200);
+  await runJob(f.env,body);await runJob(f.env,body);
+  assert.equal(f.sent.length+f.ai.length,0);
+});
