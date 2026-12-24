@@ -197,7 +197,13 @@ async function onUpdate(env,update) {
   // direct mention, forwarded message or reaction can intentionally summon it.
   if(!edited && text && !text.startsWith('/') && freshMessage(m) && !addressed(m,username(env)) &&
       !mentioned(text,env) && !reaction(text) && Math.random()<1/16){
-    await schedulePunisher(env,chat,now(),m.message_id);
+    const triggered=await schedulePunisher(env,chat,now(),m.message_id);
+    // Never initiate two rare events from the same chat message; the summon has
+    // its own weekday window with a blackout around the 20:00 digest.
+    if(!triggered){
+      try { await maybeSummon(env,chat,recipient,now(),tg,summarize); }
+      catch { console.warn('Weekday summon unavailable'); }
+    }
   }
 }
 async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600, moderateOutput=false) {
@@ -298,8 +304,6 @@ async function scheduled(env,scheduledTime,cron='0 17 * * *'){
   const end=Math.floor(scheduledTime/1000);const cutoff=now()-RETAIN;
   await env.DB.batch([q(env,'DELETE FROM messages WHERE sent_at <?',cutoff),q(env,'DELETE FROM jobs WHERE updated_at <?',cutoff),q(env,'DELETE FROM throttles WHERE at <?',cutoff)]);
   if(!groupId(env))return;
-  try { await maybeSummon(env,groupId(env),recipientId(env),end,now(),tg); }
-  catch { console.warn('Weekday summon unavailable'); }
   if(await setting(env,key(env,'dm_daily'))!=='1'&&await setting(env,key(env,'group_daily'))!=='1')return;
   await env.JOBS.send({id:`daily:${end}:${groupId(env)}`,kind:'daily',group:groupId(env),end});
 }
