@@ -450,10 +450,9 @@ function punisherFixture(t){
     return f.rareFailure?new Response('{}',{status:429}):Response.json({output:[{content:[{type:'output_text',text:JSON.stringify(f.response)}]}]});
   });
   f.arm=async()=>{
-    await f.enable();
     await onUpdate(f.env,f.update('Обычная реплика',{id:601}));
     assert.equal(f.queue.length,0);
-    const next=f.db.prepare('SELECT at FROM throttles WHERE scope LIKE ?').get('%:punisher_next:%').at;
+    const next=f.db.prepare('SELECT at FROM throttles WHERE scope LIKE ?').get('%:punisher_next').at;
     assert.equal(next,Math.floor(start/1000)+86400);
     Date.now.mock.mockImplementation(()=>start+86400000-60000);
     for(let id=602;id<=607;id++)await onUpdate(f.env,f.update(`Обычная реплика ${id}`,{id}));
@@ -472,7 +471,7 @@ test('rare character is not summonable; random interval, one bounded group reply
   const job=await f.trigger();
   assert.equal(job.kind,'punisher');assert.equal(f.ai.length,0);
   assert.doesNotMatch(JSON.stringify(job),/реплика|Сюжет/);
-  for(const forged of [{target:recipient},{group:'-88'},{epoch:499},{id:'invalid'},{end:now()-301}])await runJob(f.env,{...job,...forged});
+  for(const forged of [{target:recipient},{group:'-88'},{id:'invalid'},{end:now()-301}])await runJob(f.env,{...job,...forged});
   assert.equal(f.ai.length,0);
   await runJob(f.env,job);await runJob(f.env,job);
   assert.equal(f.ai.length,1);assert.equal(f.ai[0].store,false);
@@ -493,15 +492,15 @@ for(const response of [{message_id:0,reply:''},{message_id:999999,reply:'Неи�
   assert.equal(f.sent.length,0);assert.equal(f.ai.length,1);
 });
 
-test('rare character skips if host disabled or re-enabled before delivery',async t=>{
+test('rare character is independent of host mode and its switches',async t=>{
   const f=punisherFixture(t);await f.arm();const job=await f.trigger();
   f.duringRare=async()=>{
-    await onUpdate(f.env,f.update('/host_off',{id:701}));
-    await onUpdate(f.env,f.update('/host_on',{id:702}));
+    await onUpdate(f.env,f.update('/host_on',{id:701}));
+    await onUpdate(f.env,f.update('/host_off',{id:702}));
   };
   await runJob(f.env,job);
   assert.equal(f.ai.length,1);
-  assert.ok(f.sent.every(x=>!x.text.includes('Анальный каратель')));
+  assert.equal(f.sent.filter(x=>x.text.startsWith('Анальный каратель')).length,1);
 });
 
 test('rare character stays quiet when insufficient context or model unavailable',async t=>{
@@ -520,12 +519,12 @@ test('rare character next eligible time never exceeds three days',async t=>{
   const {schedulePunisher}=await import('../src/punisher.js');
   const f=fixture(t), end=now();
   t.mock.method(Math,'random',()=>1-Number.EPSILON);
-  await schedulePunisher(f.env,group,500,end,1);
+  await schedulePunisher(f.env,group,end,1);
   const due=f.db.prepare('select at from throttles').get().at;
   assert.equal(due,end+3*86400);
   assert.equal(f.queue.length,0);
-  await schedulePunisher(f.env,group,500,due-1,2);
+  await schedulePunisher(f.env,group,due-1,2);
   assert.equal(f.queue.length,0);
-  await schedulePunisher(f.env,group,500,due,3);
+  await schedulePunisher(f.env,group,due,3);
   assert.equal(f.queue.length,1);
 });

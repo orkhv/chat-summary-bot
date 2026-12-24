@@ -191,8 +191,7 @@ async function onUpdate(env,update) {
   // direct mention, forwarded message or reaction can intentionally summon it.
   if(!edited && text && !text.startsWith('/') && freshMessage(m) && !addressed(m,username(env)) &&
       !mentioned(text,env) && !reaction(text) && Math.random()<1/16){
-    const epoch=Number(await setting(env,key(env,'host')));
-    if(Number.isSafeInteger(epoch) && epoch>0)await schedulePunisher(env,chat,epoch,now(),m.message_id);
+    await schedulePunisher(env,chat,now(),m.message_id);
   }
 }
 async function summarize(env, input, instructions=DAILY_PROMPT, format, maxTokens=1600) {
@@ -224,9 +223,7 @@ async function targets(env,job) {
   }
   if(job.kind==='punisher'){
     return job.target===job.group && Number.isSafeInteger(job.messageId) && job.messageId>0 &&
-      Number.isSafeInteger(job.epoch) && job.epoch>0 &&
-      job.id===`punisher:${job.group}:${job.end}` && job.end>=now()-PUNISHER_TTL &&
-      Number(await setting(env,key(env,'host')))===job.epoch ? [job.group] : [];
+      job.id===`punisher:${job.group}:${job.end}` && job.end>=now()-PUNISHER_TTL ? [job.group] : [];
   }
   if(job.kind==='weekly'){
     const expected=weeklyJob(groupId(env),job.end);

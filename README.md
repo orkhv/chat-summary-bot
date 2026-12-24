@@ -22,9 +22,7 @@ Existing subscriptions, the seven-day history window and the ten-minute
   eight preceding messages from the last 30 minutes plus the question, each
   clipped to 400 characters, with a 256-token output budget. Context is group-wide.
 - A few standalone Russian thanks and celebrations can earn a reaction at most
-  once every six hours. Once every 1–3 days of chat activity, a rare fictional
-  character may reply to an absurd recent message (see [prompt](prompts/punisher.js)).
-  No command summons it; it stays silent if there is no good joke.
+  once every six hours. Ordinary conversation makes no host model calls.
 - Digests adopt the host's voice. Sunday's existing post includes counts for
   stored messages, replies and active noon-to-noon periods, plus an optional
   playful award. No additional scheduled posts or model calls are needed.
@@ -42,3 +40,5 @@ cannot perform these actions.
 Turning the host off stops new host interactions. It does not undo previously
 applied Telegram changes. Restore those with the corresponding commands or
 Telegram's own controls.
+
+Отдельный персонаж [Анальный каратель](prompts/punisher.js) не зависит от режима тамады. При активности чата иногда отвечает на абсурдную реплику после случайной паузы в 1–3 дня; команды вызова нет.
