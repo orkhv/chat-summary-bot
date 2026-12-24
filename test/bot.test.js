@@ -215,3 +215,223 @@ test('an older enqueue failure does not release a newer reservation',async t=>{
   assert.equal(f.queue.length,1);
   assert.equal(f.db.prepare('select at from throttles').get().at,Math.floor(start/1000)+600);
 });
+
+function hostFixture(t){
+  const f=fixture(t);
+  const original=globalThis.fetch;
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    const method=url.split('/').at(-1);
+    if(method==='getChatMember' && f.role)return Response.json({ok:true,result:f.role});
+    if(method==='getFile')return Response.json({ok:true,result:{file_path:'photos/file_1.jpg',file_size:3}});
+    if(method==='file_1.jpg')return new Response('jpg');
+    if(['setMessageReaction','setChatTitle','setChatPhoto','setChatMemberTag'].includes(method)){
+      calls.push([method,req.body instanceof FormData?req.body:JSON.parse(req.body)]);
+      return Response.json({ok:!f.rejectAction});
+    }
+    const result=await original(url,req);
+    if(url.includes('openai.com'))await f.duringModel?.();
+    return result;
+  });
+  f.calls=calls;
+  f.enable=async()=>{await onUpdate(f.env,f.update('/host_on',{id:500}));f.sent.length=0;};
+  f.ask=(id,opts={})=>{
+    const u=f.update('@digest_test_bot куда идём?',{id,...opts});
+    (u.message??u.edited_message).entities=[{type:'mention',offset:0,length:16}];
+    return u;
+  };
+  return f;
+}
+
+test('host is opt-in, bound to group and never activated by forwards, edits or non-admins',async t=>{
+  const f=hostFixture(t);
+  f.role={status:'member'};
+  await onUpdate(f.env,f.update('/host_on'));
+  assert.equal(f.sent[0].text,REPLIES.adminOnly);
+  f.role={status:'creator'};
+  for(const opts of [{private:true},{chat:'-555'},{edited:true},{bot:true},{date:now()-121}]){
+    await onUpdate(f.env,f.update('/host_on',opts));
+  }
+  const forwarded=f.update('/host_on');
+  forwarded.message.forward_origin={type:'user'};
+  await onUpdate(f.env,forwarded);
+  await onUpdate(f.env,f.update('ура!'));
+  await onUpdate(f.env,f.ask(2));
+  assert.equal(f.calls.length,0);
+  assert.equal(f.queue[0].kind,'manual');
+  assert.equal(f.db.prepare('select count(*) n from settings').get().n,0);
+});
+
+test('host only replies to direct requests, with bounded local context and independent summary quota',async t=>{
+  const f=hostFixture(t);
+  await f.enable();
+  await onUpdate(f.env,f.update('old',{id:1,date:now()-1801}));
+  for(let id=2;id<=11;id++)await onUpdate(f.env,f.update('a'.repeat(500),{id}));
+  await onUpdate(f.env,f.update('text @digest_test_bot',{id:12}));
+  await onUpdate(f.env,f.ask(13,{edited:true}));
+  await onUpdate(f.env,f.ask(14,{chat:'-22'}));
+  await onUpdate(f.env,f.ask(15,{date:now()-122}));
+  assert.equal(f.queue.length,0);
+  await Promise.all([onUpdate(f.env,f.ask(16)),onUpdate(f.env,f.ask(17))]);
+  await onUpdate(f.env,f.update('/summary',{id:18}));
+  assert.deepEqual(f.queue.map(j=>j.kind),['host','manual']);
+  assert.equal(f.sent.length,0);
+  const job=f.queue[0];
+  assert.doesNotMatch(JSON.stringify(job),/куда/);
+  for(const bad of [{target:recipient},{group:'-22'},{id:'bad'},{end:now()-301}])await runJob(f.env,{...job,...bad});
+  assert.equal(f.ai.length,0);
+  await runJob(f.env,job);await runJob(f.env,job);
+  assert.equal(f.ai.length,1);
+  const {question,history}=JSON.parse(f.ai[0].input);
+  assert.equal(history.length,8);
+  assert.ok(history.every(row=>row.text.length<=400));
+  assert.match(question.text,/куда/);
+  assert.equal(f.ai[0].max_output_tokens,256);
+  assert.equal(f.ai[0].store,false);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.sent[0].chat_id,group);
+  assert.equal(f.sent[0].reply_parameters.message_id,job.messageId);
+});
+
+test('reply to this bot only, disable during generation suppresses delivery',async t=>{
+  const f=hostFixture(t);await f.enable();
+  const u=f.update('серьёзно?',{id:7});
+  u.message.reply_to_message={message_id:4,from:{username:'other_bot',is_bot:true}};
+  await onUpdate(f.env,u);assert.equal(f.queue.length,0);
+  u.message.reply_to_message.from.username='Digest_Test_Bot';
+  f.env.JOBS.send=async()=>{throw Error('offline')};
+  await assert.rejects(onUpdate(f.env,u),/offline/);
+  f.env.JOBS.send=async j=>f.queue.push(j);
+  await onUpdate(f.env,u);
+  f.duringModel=()=>onUpdate(f.env,f.update('/host_off',{id:501}));
+  await runJob(f.env,f.queue[0]);
+  assert.equal(f.ai.length,1);
+  assert.deepEqual(f.sent.map(m=>m.text),[REPLIES.hostOff]);
+  await onUpdate(f.env,f.update('/host_on',{id:500}));
+  await onUpdate(f.env,f.ask(8));
+  assert.equal(f.queue.at(-1).kind,'manual');
+});
+
+test('positive reactions have a six hour group limit and fail quietly',async t=>{
+  const start=Date.now();t.mock.method(Date,'now',()=>start);
+  const f=hostFixture(t);await f.enable();
+  for(const [id,text] of ['обычный текст','спасибо за проблемы','Ура!','спасибо'].entries())
+    await onUpdate(f.env,f.update(text,{id:id+1}));
+  assert.deepEqual(f.calls,[['setMessageReaction',{chat_id:group,message_id:3,reaction:[{type:'emoji',emoji:'🎉'}]}]]);
+  Date.now.mock.mockImplementation(()=>start+21600000);
+  f.rejectAction=true;await onUpdate(f.env,f.update('Спасибо!',{id:5}));
+  assert.equal(f.calls.length,2);
+  assert.equal(f.sent.length+f.queue.length+f.ai.length,0);
+});
+
+test('host awards stay in the existing weekly post, without another model call',async t=>{
+  const f=weekFixture(t);
+  await onUpdate(f.env,f.update('/host_on'));
+  f.add(sunday-1,'один');f.add(sunday-100,'два');f.add(sunday-1,'foreign','-55');
+  f.add(sunday,'next');f.add(sunday-7*86400-1,'old');
+  await trigger(f);await runJob(f.env,f.queue.shift());
+  assert.equal(f.ai.length,1);
+  assert.match(f.ai[0].instructions,/шуточное звание/);
+  assert.equal(f.sent.length,2);
+  assert.match(f.sent[1].text,/сообщений: 2, из них ответов: 0.*Прогноз/s);
+  await onUpdate(f.env,f.update('/summary',{id:33}));await runJob(f.env,f.queue.shift());
+  assert.match(f.ai[1].instructions,/тамада/);
+});
+
+test('only explicit, authorized admin edits reach Telegram, once per message',async t=>{
+  const f=hostFixture(t);
+  const title=f.update('/host_title Новый сезон',{id:10});
+  const tag=f.update('/host_tag Шеф',{id:11});
+  tag.message.reply_to_message=f.update('тест',{user:42}).message;
+  const photo=f.update(undefined,{id:12});
+  Object.assign(photo.message,{caption:'/host_photo',photo:[{file_id:'fake'}]});
+  await onUpdate(f.env,title);
+  await f.enable();
+  f.role={status:'administrator'};
+  for(const u of [title,tag,photo])await onUpdate(f.env,u);
+  assert.equal(f.calls.length,0);
+  f.role={status:'administrator',can_manage_tags:true,can_change_info:true};
+  await onUpdate(f.env,f.update('/host_tag Шеф',{id:13}));
+  await onUpdate(f.env,f.update('/host_title bad',{edited:true,id:14}));
+  await onUpdate(f.env,f.update('/host_title bad',{chat:'-11',id:15}));
+  assert.equal(f.calls.length,0);
+  for(const u of [title,tag,photo,photo,title,tag])await onUpdate(f.env,u);
+  assert.deepEqual(f.calls.slice(0,2),[
+    ['setChatTitle',{chat_id:group,title:'Новый сезон'}],
+    ['setChatMemberTag',{chat_id:group,user_id:42,tag:'Шеф'}]
+  ]);
+  assert.equal(f.calls.length,3);
+  assert.equal(f.calls[2][0],'setChatPhoto');
+  assert.equal(f.calls[2][1].get('chat_id'),group);
+  assert.equal(f.calls[2][1].get('photo').size,3);
+  assert.equal(f.ai.length+f.queue.length,0);
+});
+
+test('literal username and code stay silent in host mode but legacy mentions still request a digest',async t=>{
+  const f=hostFixture(t);await f.enable();
+  const code=f.ask(1);
+  code.message.entities[0].type='code';
+  await onUpdate(f.env,code);
+  await onUpdate(f.env,f.update('@digest_test_bot',{id:2}));
+  assert.equal(f.queue.length+f.sent.length+f.ai.length,0);
+  assert.equal(f.db.prepare('select count(*) n from messages').get().n,2);
+  await onUpdate(f.env,f.ask(3));
+  await onUpdate(f.env,f.update('/host_off',{id:501}));
+  await onUpdate(f.env,f.update('@digest_test_bot',{id:4}));
+  assert.deepEqual(f.queue.map(j=>j.kind),['host','manual']);
+});
+
+test('photo size is enforced while streaming even without Telegram metadata',async t=>{
+  const {uploadPhoto}=await import('../src/host.js');
+  const uploads=[];
+  let bytes=2_000_000;
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    if(url.endsWith('/setChatPhoto')){
+      uploads.push(req.body.get('photo').size);
+      return Response.json({ok:true});
+    }
+    return new Response(new Uint8Array(bytes));
+  });
+  const file={file_path:'photos/file_2.jpg'};
+  const env={TELEGRAM_BOT_TOKEN:'fake',GROUP_CHAT_ID:group};
+  await uploadPhoto(env,file);
+  bytes++;
+  await assert.rejects(uploadPhoto(env,file),/too large/);
+  bytes=0;
+  await assert.rejects(uploadPhoto(env,file),/Unexpected/);
+  bytes=4;
+  await assert.rejects(uploadPhoto(env,{...file,file_size:5}),/Unexpected/);
+  await assert.rejects(uploadPhoto(env,{...file,file_size:3}),/too large/);
+  assert.deepEqual(uploads,[2_000_000]);
+});
+
+test('early host redelivery waits for lease expiry and recovers exactly once',async t=>{
+  const start=Date.now();t.mock.method(Date,'now',()=>start);
+  const f=hostFixture(t);await f.enable();await onUpdate(f.env,f.ask(4));
+  const body=f.queue[0];
+  f.db.prepare('INSERT INTO jobs VALUES(?,?,?)').run(body.id,'processing',now()-100);
+  const events=[];
+  const message={body,attempts:2,ack(){events.push('ack')},retry(r){events.push(r.delaySeconds)}};
+  await bot.queue({messages:[message]},f.env);
+  assert.deepEqual(events,[5]);assert.equal(f.ai.length,0);
+  Date.now.mock.mockImplementation(()=>start+5000);
+  await bot.queue({messages:[message,message]},f.env);
+  assert.deepEqual(events,[5,'ack','ack']);
+  assert.equal(f.sent.length,1);assert.equal(f.ai.length,1);
+  for(const status of ['delivering','delivery_failed','complete']){
+    f.db.prepare('UPDATE jobs SET status=?,updated_at=?').run(status,now()-200);
+    await runJob(f.env,body);
+  }
+  assert.equal(f.ai.length,1);
+});
+
+for(const fails of [false,true])test('late worker cannot send or delete a newer claim, failure='+fails,async t=>{
+  const f=hostFixture(t);await f.enable();await onUpdate(f.env,f.ask(5));
+  const job=f.queue[0], newer=now()+105;
+  f.duringModel=()=>f.db.prepare('UPDATE jobs SET updated_at=? WHERE id=?').run(newer,job.id);
+  f.setFail(fails);
+  if(fails)await assert.rejects(runJob(f.env,job),/429/);
+  else await runJob(f.env,job);
+  assert.equal(f.sent.length,0);
+  assert.deepEqual({...f.db.prepare('SELECT * FROM jobs').get()},{id:job.id,status:'processing',updated_at:newer});
+});

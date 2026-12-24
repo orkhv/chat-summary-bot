@@ -1,3 +1,5 @@
+import {PERSONALITY} from '../prompts/host.js';
+import {weeklyStats} from './host.js';
 import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const DAY = 86400;
 export const WEEKLY = '0 9 * * SUN';
@@ -31,7 +33,7 @@ async function sliceDay(env,group,start) {
   return {text:selected.join('\n')};
 }
 
-export async function weeklySummary(env,job,summarize) {
+export async function weeklySummary(env,job,summarize,host=false) {
   const start=job.end-7*DAY, days=[];
   for(let t=start;t<job.end;t+=DAY){
     const day=await sliceDay(env,job.group,t);
@@ -52,9 +54,12 @@ export async function weeklySummary(env,job,summarize) {
     type:'object',additionalProperties:false,required:['recap','predictions'],
     properties:{recap:{type:'string'},predictions:{type:'array',items:{type:'string'},minItems:2,maxItems:3}}
   }};
-  const {recap,predictions}=JSON.parse(await summarize(env,input,WEEKLY_PROMPT,format));
+  const instructions=host ? WEEKLY_PROMPT+'\n'+PERSONALITY+
+    '\nЕсли есть за что, вплети в recap одно шуточное звание за конкретный добрый или смешной поступок. Не выдумывай достижения.' : WEEKLY_PROMPT;
+  const {recap,predictions}=JSON.parse(await summarize(env,input,instructions,format));
   if(!recap?.trim() || !Array.isArray(predictions) || ![2,3].includes(predictions.length) ||
     predictions.some(p=>!p.trim()))throw new Error('Invalid weekly digest');
   const forecast='Прогноз на следующую неделю\nШутки ради, без гарантий.\n'+predictions.map(p=>'— '+p.trim()).join('\n');
-  return {text:[title,recap.trim(),forecast].join('\n\n'),empty:false};
+  const stats=host ? await weeklyStats(env,job) : '';
+  return {text:[title,recap.trim(),stats,forecast].filter(Boolean).join('\n\n'),empty:false};
 }
