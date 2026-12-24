@@ -22,7 +22,9 @@ Existing subscriptions, the seven-day history window and the ten-minute
   eight preceding messages from the last 30 minutes plus the question, each
   clipped to 400 characters, with a 256-token output budget. Context is group-wide.
 - A few standalone Russian thanks and celebrations can earn a reaction at most
-  once every six hours. Ordinary conversation makes no model calls.
+  once every six hours. Once every 1–3 days of chat activity, a rare fictional
+  character may reply to an absurd recent message (see [prompt](prompts/punisher.js)).
+  No command summons it; it stays silent if there is no good joke.
 - Digests adopt the host's voice. Sunday's existing post includes counts for
   stored messages, replies and active noon-to-noon periods, plus an optional
   playful award. No additional scheduled posts or model calls are needed.
