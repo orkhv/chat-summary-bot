@@ -1,3 +1,4 @@
+import {recordRecipientActivity, maybeSummon} from './summon.js';
 import {schedulePunisher, punisherReply, PUNISHER_TTL} from './punisher.js';
 import {addressed, hostReply, reaction, uploadPhoto} from './host.js';
 import {PERSONALITY} from '../prompts/host.js';
@@ -158,6 +159,11 @@ async function onUpdate(env,update) {
   if(!['group','supergroup'].includes(m.chat.type))return;
   if(!groupId(env)) { if(!edited && cmd==='id') await send(env,chat,`ID этого чата: ${chat}. Передай его администратору бота.`); return; }
   if(chat!==groupId(env))return;
+  const recipient=recipientId(env);
+  if(!edited && !m.sender_chat && recipient && val(m.from.id)===recipient && Number.isInteger(m.date) &&
+      m.date<=now() && m.date>=now()-RETAIN){
+    await recordRecipientActivity(env,chat,recipient,m.date);
+  }
   if(!edited && cmd==='id') {await send(env,chat,`ID этого чата: ${chat}`);return;}
   if(!edited && (cmd==='daily_on'||cmd==='daily_off')) {
     if(!await admin(env,m)){await send(env,chat,REPLIES.adminOnly);return;}
@@ -292,6 +298,8 @@ async function scheduled(env,scheduledTime,cron='0 17 * * *'){
   const end=Math.floor(scheduledTime/1000);const cutoff=now()-RETAIN;
   await env.DB.batch([q(env,'DELETE FROM messages WHERE sent_at <?',cutoff),q(env,'DELETE FROM jobs WHERE updated_at <?',cutoff),q(env,'DELETE FROM throttles WHERE at <?',cutoff)]);
   if(!groupId(env))return;
+  try { await maybeSummon(env,groupId(env),recipientId(env),end,now(),tg); }
+  catch { console.warn('Weekday summon unavailable'); }
   if(await setting(env,key(env,'dm_daily'))!=='1'&&await setting(env,key(env,'group_daily'))!=='1')return;
   await env.JOBS.send({id:`daily:${end}:${groupId(env)}`,kind:'daily',group:groupId(env),end});
 }

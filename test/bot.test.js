@@ -544,3 +544,69 @@ for(const status of ['processing','delivering'])test('rare character deliberatel
   await runJob(f.env,body);await runJob(f.env,body);
   assert.equal(f.sent.length+f.ai.length,0);
 });
+
+function summonFixture(t){
+  const friday=Date.parse('2026-12-25T17:00:00Z');
+  t.mock.method(Date,'now',()=>friday);
+  t.mock.method(Math,'random',()=>0);
+  const f=fixture(t), original=globalThis.fetch;
+  f.summonMember={status:'member',user:{id:Number(recipient),first_name:'Тест <&>'}};
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    if(url.endsWith('/getChatMember')&&String(JSON.parse(req.body).user_id)===recipient)
+      return Response.json({ok:true,result:f.summonMember});
+    return original(url,req);
+  });
+  f.time=days=>friday+days*86400000;
+  f.day=async days=>{Date.now.mock.mockImplementation(()=>f.time(days));await scheduled(f.env,f.time(days));};
+  let id=7000;
+  f.activity=days=>{
+    Date.now.mock.mockImplementation(()=>f.time(days));
+    for(let i=0;i<4;i++)f.db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?)').run(group,id++,now()-60-i,'Участник','Событие чата',null);
+  };
+  return f;
+}
+
+test('weekday ritual waits for observation, tags configured recipient once in an active chat and skips weekends', async t=>{
+  const f=summonFixture(t);
+  f.activity(0);await f.day(0);assert.equal(f.sent.length,0);
+  for(const days of [1,2]){f.activity(days);await f.day(days);}
+  assert.equal(f.sent.length,0);
+  f.activity(3);await f.day(3);await f.day(3);
+  assert.equal(f.sent.length,1);assert.equal(f.ai.length,0);assert.equal(f.queue.length,0);
+  const msg=f.sent[0],entity=msg.entities[0];
+  assert.equal(msg.chat_id,group);assert.match(msg.text,/^Ритуал призыва/);
+  assert.equal(msg.text.slice(entity.offset,entity.offset+entity.length),'Тест <&>');
+  assert.equal(entity.url,`tg://user?id=${recipient}`);assert.equal(msg.parse_mode,undefined);
+  for(const days of [4,5,7]){f.activity(days);await f.day(days);}
+  assert.equal(f.sent.length,1);
+  f.activity(10);await f.day(10);assert.equal(f.sent.length,2);
+});
+
+test('weekday ritual skips if recipient spoke recently or no group activity',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  await f.day(3);assert.equal(f.sent.length,0);
+  f.activity(4);await onUpdate(f.env,f.update('Я на связи',{user:recipient,id:9003,date:now()-1}));
+  await f.day(4);assert.equal(f.sent.length,0);
+  f.activity(5);await f.day(5);assert.equal(f.sent.length,1);
+});
+
+test('weekday ritual skips a recipient no longer in group and does not roll twice per slot',async t=>{
+  const f=summonFixture(t);await f.day(0);
+  f.activity(3);f.summonMember.status='left';await f.day(3);assert.equal(f.sent.length,0);
+  f.summonMember.status='member';await f.day(3);assert.equal(f.sent.length,0);
+  f.activity(4);Math.random.mock.mockImplementation(()=>0.9);await f.day(4);
+  Math.random.mock.mockImplementation(()=>0);await f.day(4);assert.equal(f.sent.length,0);
+  f.activity(5);await f.day(5);assert.equal(f.sent.length,1);
+});
+
+test('only the configured recipient in the configured group updates the last-activity marker; older updates cannot move it back',async t=>{
+  const f=summonFixture(t);
+  await onUpdate(f.env,f.update('Привет',{user:recipient,id:9101,chat:'-88'}));
+  await onUpdate(f.env,f.update('Привет',{user:recipient,id:9102,private:true}));
+  await onUpdate(f.env,f.update('Привет',{user:'444',id:9103}));
+  const seen=()=>f.db.prepare('SELECT value FROM settings WHERE key LIKE ?').get('%:summon_seen:%');
+  assert.equal(seen(),undefined);
+  await onUpdate(f.env,f.update('Привет',{user:recipient,id:9104,date:now()-1}));
+  await onUpdate(f.env,f.update('Старое сообщение',{user:recipient,id:9105,date:now()-100}));
+  assert.equal(Number(seen().value),now()-1);
+});
