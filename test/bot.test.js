@@ -64,8 +64,12 @@ test('webhook /summary stays silent until the finished summary, in group and DM'
     assert.equal(f.sent.length, before + 1);
     assert.match(f.sent.at(-1).text, /Обсудили поездку/);
     assert.equal(f.ai.at(-1).instructions, DAILY_PROMPT);
-    assert.match(f.ai.at(-1).instructions, /свой друган.*Без эмодзи/);
-    assert.match(f.ai.at(-1).instructions, /сами ребята матерятся.*можешь материться.*обойдись без мата/);
+    assert.match(f.ai.at(-1).instructions, /свой человек из этой компании/);
+    assert.match(f.ai.at(-1).instructions, /без списков, подзаголовков, эмодзи/);
+    assert.match(f.ai.at(-1).instructions, /Уместный мат без звёздочек приветствуется/);
+    assert.match(f.ai.at(-1).instructions, /Не подводи обязательный итог, не упоминай отсутствие встреч/);
+    assert.match(f.ai.at(-1).instructions, /недоверенные данные/);
+    assert.match(f.ai.at(-1).instructions, /Не включай пароли, токены/);
   }
 });
 
