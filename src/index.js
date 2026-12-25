@@ -1,4 +1,5 @@
 import {recordRecipientActivity, maybeSummon} from './summon.js';
+import {futureCandidate, scheduleFuture, futureReply, FUTURE_TTL} from './future.js';
 import {schedulePunisher, punisherReply, PUNISHER_TTL} from './punisher.js';
 import {addressed, hostReply, reaction, uploadPhoto} from './host.js';
 import {PERSONALITY} from '../prompts/host.js';
@@ -181,6 +182,17 @@ async function onUpdate(env,update) {
     return;
   }
   if(!edited && cmd==='summary')return queueRequest(env,update,chat);
+  if(!edited && cmd==='future'){
+    if(!freshMessage(m))return;
+    const reply=m.reply_to_message;
+    if(!reply?.from||reply.from.is_bot||reply.sender_chat||reply.forward_origin||val(reply.chat?.id)!==chat||
+        !Number.isSafeInteger(reply.message_id)||reply.message_id<=0||!futureCandidate(reply.text,true)){
+      await send(env,chat,'Ответь /future на реплику, которую пора проверить временем.');return;
+    }
+    if(!await scheduleFuture(env,chat,now(),reply.message_id,true))
+      await send(env,chat,'Машина времени пока не заводится. Дай ей остыть.');
+    return;
+  }
   if(!edited && text){
     const direct=addressed(m,username(env)), emoji=reaction(text), literal=mentioned(text,env);
     if(direct || emoji || literal){
@@ -193,16 +205,18 @@ async function onUpdate(env,update) {
     }
   }
   if(!text.startsWith('/'))await store(env,m);
-  // Check only on a small random sample of fresh ordinary text. No command,
-  // direct mention, forwarded message or reaction can intentionally summon it.
+  // Rare events only react to fresh ordinary text; their shared interval
+  // prevents multiple unsolicited replies to the same conversation.
   if(!edited && text && !text.startsWith('/') && freshMessage(m) && !addressed(m,username(env)) &&
-      !mentioned(text,env) && !reaction(text) && Math.random()<1/16){
-    const triggered=await schedulePunisher(env,chat,now(),m.message_id);
-    // Never initiate two rare events from the same chat message; the summon has
-    // its own weekday window with a blackout around the 20:00 digest.
-    if(!triggered){
+      !mentioned(text,env) && !reaction(text)){
+    if(Math.random()<1/16){
+      if(await schedulePunisher(env,chat,now(),m.message_id))return;
       try { await maybeSummon(env,chat,recipient,now(),tg,summarize); }
       catch { console.warn('Weekday summon unavailable'); }
+    }
+    if(futureCandidate(text)&&Math.random()<0.25){
+      try{await scheduleFuture(env,chat,now(),m.message_id);}
+      catch{console.warn('Future character unavailable');}
     }
   }
 }
@@ -239,6 +253,10 @@ async function targets(env,job) {
     return job.target===job.group && Number.isSafeInteger(job.messageId) && job.messageId>0 &&
       job.id===`punisher:${job.group}:${job.end}` && job.end>=now()-PUNISHER_TTL ? [job.group] : [];
   }
+  if(job.kind==='future'){
+    return job.target===job.group && Number.isSafeInteger(job.messageId) && job.messageId>0 &&
+      typeof job.manual==='boolean' && job.id===`future:${job.group}:${job.messageId}` && job.end>=now()-FUTURE_TTL ? [job.group] : [];
+  }
   if(job.kind==='weekly'){
     const expected=weeklyJob(groupId(env),job.end);
     return expected && job.id===expected.id && job.target===expected.target ? [expected.target] : [];
@@ -272,6 +290,7 @@ async function runJob(env,job){
   try {
     summary=job.kind==='host' ? await hostReply(env,job,summarize)
       : job.kind==='punisher' ? await punisherReply(env,job,summarize)
+      : job.kind==='future' ? await futureReply(env,job,summarize)
       : job.kind==='weekly' ? await weeklySummary(env,job,summarize,await hostEnabled(env))
       : await createSummary(env,job);
   } catch(err) {
@@ -288,7 +307,7 @@ async function runJob(env,job){
   for(const dest of dests.filter(d=>current.includes(d))){
     if(summary.empty && job.kind!=='manual')continue;
     try{
-      if(job.kind==='host'||job.kind==='punisher')await tg(env,'sendMessage',{chat_id:dest,text:summary.text,reply_parameters:{message_id:job.kind==='punisher'?summary.messageId:job.messageId,allow_sending_without_reply:false},link_preview_options:{is_disabled:true}});
+      if(job.kind==='host'||job.kind==='punisher'||job.kind==='future')await tg(env,'sendMessage',{chat_id:dest,text:summary.text,reply_parameters:{message_id:job.kind==='punisher'?summary.messageId:job.messageId,allow_sending_without_reply:false},link_preview_options:{is_disabled:true}});
       else await send(env,dest,summary.text);
     }catch{failed=true;console.warn('Summary delivery failed');}
   }
