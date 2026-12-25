@@ -718,6 +718,9 @@ test('future honor shared spacing, digest blackout and group binding; no trigger
   await onUpdate(f.env,f.update(plan,{id:711,edited:true}));
   await onUpdate(f.env,f.update(plan,{id:712,date:now()-121}));
   await onUpdate(f.env,f.update('Давайте сделаем пароль для проекта',{id:713}));
+  await onUpdate(f.env,f.update('Давайте позвоним +1 234 567 8901',{id:720}));
+  await onUpdate(f.env,f.update('Давайте secret key example',{id:721}));
+  await onUpdate(f.env,f.update('Давайте заплатим 500 USD',{id:722}));
   const forwarded=f.update(plan,{id:714});forwarded.message.forward_origin={type:'user'};
   await onUpdate(f.env,forwarded);
   await onUpdate(f.env,f.update('/future',{id:715}));
@@ -740,6 +743,11 @@ test('future manual command replies to stored group message without random gate,
   await runJob(f.env,f.queue[0]);assert.equal(f.sent.at(-1).reply_parameters.message_id,730);
   const second=f.update('/future',{id:732});second.message.reply_to_message=target.message;
   await onUpdate(f.env,second);assert.equal(f.queue.length,1);
+  f.advance(2*86400);
+  const third=f.update('/future',{id:733});third.message.reply_to_message=target.message;
+  await onUpdate(f.env,third);assert.equal(f.queue.length,2);
+  assert.notEqual(f.queue[0].id,f.queue[1].id);
+  await runJob(f.env,f.queue[1]);assert.equal(f.ai.length,2);
 });
 
 for(const mode of ['skip','flag','link','invalid-target','stale'])test('future stays silent on '+mode,async t=>{
@@ -753,4 +761,26 @@ for(const mode of ['skip','flag','link','invalid-target','stale'])test('future s
   await runJob(f.env,job);
   assert.equal(f.sent.length,0);
   if(mode==='invalid-target'||mode==='stale')assert.equal(f.ai.length,0);
+});
+
+test('future releases only its own cooldown if another rare event wins reservation race',async t=>{
+  const f=futureFixture(t);
+  const original=f.env.DB.prepare;
+  f.env.DB.prepare=sql=>sql.includes('excluded.at-1800')
+    ?{bind:()=>({run:async()=>({meta:{changes:0}})})}:original(sql);
+  await onUpdate(f.env,f.update('Давайте сделаем новую вещь',{id:760}));
+  assert.equal(f.queue.length,0);
+  assert.equal(f.db.prepare('SELECT at FROM throttles WHERE scope=?').get(group+':future_last'),undefined);
+  f.env.DB.prepare=original;
+  await onUpdate(f.env,f.update('Давайте сделаем другую вещь',{id:761}));assert.equal(f.queue.length,1);
+});
+
+test('future manual command accepts a saved photo caption',async t=>{
+  const f=futureFixture(t);Math.random.mock.mockImplementation(()=>0.99);
+  const target=f.update('',{id:770});delete target.message.text;target.message.caption='Вот наш гениальный план';
+  await onUpdate(f.env,target);
+  const cmd=f.update('/future',{id:771});cmd.message.reply_to_message=target.message;
+  await onUpdate(f.env,cmd);assert.equal(f.queue.length,1);
+  await runJob(f.env,f.queue[0]);assert.equal(f.sent[0].reply_parameters.message_id,770);
+  assert.deepEqual(JSON.parse(f.ai[0].input),{text:'Вот наш гениальный план'});
 });
