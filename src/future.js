@@ -7,10 +7,14 @@ export const FUTURE_TTL=300;
 const empty=()=>({empty:true});
 const plan=/(?:^|[^\p{L}\p{N}_])(?:давай(?:те)?|надо срочно|надо бы|нужно будет|планиру(?:ю|ем)|собира(?:юсь|емся)|с понедельника|сдела(?:ю|ем)|запусти(?:м|ть)|добави(?:м|ть)|куплю|купим|за пять минут|за 5 минут|это на пять минут|это на 5 минут)(?=$|[^\p{L}\p{N}_])/iu;
 
+// Rare jokes are optional: conservatively skip likely secrets, codes, phone
+// numbers, financial details and other identifiable data before any model call.
+const sensitive=/@|https?:|www\.|\d{4,}|(?:\d[\s()+.-]*){6,}|\b[a-z0-9_-]{20,}\b|\b(?:sk-|token|password|passphrase|secret|api[-_ ]?key|private[-_ ]?key|otp|pin|iban|cvv|cvc|passport|address|phone|credential|recovery phrase)\b|парол|секрет|код доступа|код подтверждения|пин-код|реквизит|паспорт|номер\s+(?:карт|телефон|сч[её]т)|адрес|кошел[её]к|[\d]\s*(?:₽|\$|€|руб|usd|usdt|eur|доллар|евро)/iu;
+
 export function futureCandidate(text,manual=false){
   if(typeof text!=='string')return false;
   text=text.trim();
-  return text.length>=8&&text.length<=400&&!/^\/|@|https?:|www\.|\b(?:sk-|token|password)|парол|секрет|код доступа/iu.test(text)
+  return text.length>=8&&text.length<=400&&!text.startsWith('/')&&!sensitive.test(text)
     &&(manual||plan.test(text));
 }
 
@@ -35,10 +39,15 @@ export async function scheduleFuture(env,group,end,messageId,manual=false){
   const scope=group+':future_last';
   const claim=await env.DB.prepare('INSERT INTO throttles(scope,at) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM throttles WHERE scope=? AND at>?) ON CONFLICT(scope) DO UPDATE SET at=excluded.at WHERE throttles.at<=excluded.at-?')
     .bind(scope,end,group+':rare_event',end-1800,COOLDOWN).run();
-  if(!claim.meta?.changes||!await reserveRareEvent(env,group,end))return false;
+  if(!claim.meta?.changes)return false;
+  if(!await reserveRareEvent(env,group,end)){
+    // Another rare event won the race. Release only this reservation.
+    await env.DB.prepare('DELETE FROM throttles WHERE scope=? AND at=?').bind(scope,end).run();
+    return false;
+  }
   // This is an optional surprise: don't replay after uncertain queue delivery.
   try{
-    await env.JOBS.send({kind:'future',id:'future:'+group+':'+messageId,group,target:group,end,messageId,manual});
+    await env.JOBS.send({kind:'future',id:'future:'+group+':'+messageId+':'+end,group,target:group,end,messageId,manual});
     return true;
   }catch{console.warn('Future character unavailable');return false;}
 }
