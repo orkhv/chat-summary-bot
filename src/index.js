@@ -186,7 +186,7 @@ async function onUpdate(env,update) {
     if(!freshMessage(m))return;
     const reply=m.reply_to_message;
     if(!reply?.from||reply.from.is_bot||reply.sender_chat||reply.forward_origin||val(reply.chat?.id)!==chat||
-        !Number.isSafeInteger(reply.message_id)||reply.message_id<=0||!futureCandidate(reply.text,true)){
+        !Number.isSafeInteger(reply.message_id)||reply.message_id<=0||!futureCandidate(reply.text||reply.caption,true)){
       await send(env,chat,'Ответь /future на реплику, которую пора проверить временем.');return;
     }
     if(!await scheduleFuture(env,chat,now(),reply.message_id,true))
@@ -255,7 +255,7 @@ async function targets(env,job) {
   }
   if(job.kind==='future'){
     return job.target===job.group && Number.isSafeInteger(job.messageId) && job.messageId>0 &&
-      typeof job.manual==='boolean' && job.id===`future:${job.group}:${job.messageId}` && job.end>=now()-FUTURE_TTL ? [job.group] : [];
+      typeof job.manual==='boolean' && job.id===`future:${job.group}:${job.messageId}:${job.end}` && job.end>=now()-FUTURE_TTL ? [job.group] : [];
   }
   if(job.kind==='weekly'){
     const expected=weeklyJob(groupId(env),job.end);
