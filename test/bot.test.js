@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import bot,{onUpdate,runJob,scheduled,splitText} from '../src/index.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
 import {SUMMON_PROMPT} from '../prompts/summon.js';
+import {FUTURE_PROMPT} from '../prompts/future.js';
 import {REPLIES} from '../prompts/replies.js';
 import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const now=()=>Math.floor(Date.now()/1000);
@@ -664,4 +665,122 @@ test('recipient returning during generation suppresses the invitation',async t=>
   const f=summonFixture(t);await f.day(0);f.activity(3);
   f.duringSummon=()=>onUpdate(f.env,f.update('Я уже тут',{id:9900,user:recipient,date:now()}));
   await f.day(3);assert.equal(f.ai.length,1);assert.equal(f.sent.length,0);
+});
+
+function futureFixture(t) {
+  const f=fixture(t);
+  const initial=Date.parse('2026-12-25T13:00:00Z');
+  t.mock.method(Date,'now',()=>initial);
+  t.mock.method(Math,'random',()=>0.1); // Future roll succeeds, existing rare sample does not.
+  const original=globalThis.fetch;
+  f.futureText='В 2040 году на это уже выделяют отдельную планету.';
+  f.moderation={output:{type:'moderation_result',flagged:false}};
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    const p=JSON.parse(req.body);
+    if(url.includes('openai.com')&&p.instructions===FUTURE_PROMPT){
+      f.ai.push(p);
+      return Response.json({moderation:f.moderation,output:[{content:[{type:'output_text',text:f.futureText}]}]});
+    }
+    return original(url,req);
+  });
+  f.advance=seconds=>Date.now.mock.mockImplementation(()=>initial+seconds*1000);
+  return f;
+}
+
+test('future character only samples plans, replies once to their message, shares rare cooldown',async t=>{
+  const f=futureFixture(t);
+  await onUpdate(f.env,f.update('Обычный разговор',{id:700}));
+  await onUpdate(f.env,f.update('Давайте сделаем еще одну штуку',{id:701}));
+  assert.equal(f.queue.length,1);
+  assert.equal(f.queue[0].kind,'future');
+  assert.equal(f.ai.length,0);
+  await onUpdate(f.env,f.update('Надо срочно запустить другую штуку',{id:702}));
+  await onUpdate(f.env,f.update('Давайте сделаем еще одну штуку',{id:701}));
+  assert.equal(f.queue.length,1);
+  await runJob(f.env,f.queue[0]);await runJob(f.env,f.queue[0]);
+  assert.equal(f.ai.length,1);assert.equal(f.sent.length,1);
+  assert.deepEqual(JSON.parse(f.ai[0].input),{text:'Давайте сделаем еще одну штуку'});
+  assert.equal(f.ai[0].store,false);
+  assert.equal(f.ai[0].moderation.model,'omni-moderation-latest');
+  assert.match(f.sent[0].text,/^Человек из будущего\n\n/);
+  assert.deepEqual(f.sent[0].reply_parameters,{message_id:701,allow_sending_without_reply:false});
+  assert.equal(f.sent[0].chat_id,group);
+  f.advance(2*86400-1);
+  await onUpdate(f.env,f.update('Давайте сделаем другой проект',{id:703}));assert.equal(f.queue.length,1);
+  f.advance(2*86400);
+  await onUpdate(f.env,f.update('Давайте сделаем другой проект',{id:704}));assert.equal(f.queue.length,2);
+});
+
+test('future honor shared spacing, digest blackout and group binding; no trigger on commands, edits, stale or sensitive messages',async t=>{
+  const f=futureFixture(t);
+  const plan='Давайте сделаем новую вещь';
+  await onUpdate(f.env,f.update(plan,{id:710,chat:'-1008'}));
+  await onUpdate(f.env,f.update(plan,{id:711,edited:true}));
+  await onUpdate(f.env,f.update(plan,{id:712,date:now()-121}));
+  await onUpdate(f.env,f.update('Давайте сделаем пароль для проекта',{id:713}));
+  await onUpdate(f.env,f.update('Давайте позвоним +1 234 567 8901',{id:720}));
+  await onUpdate(f.env,f.update('Давайте secret key example',{id:721}));
+  await onUpdate(f.env,f.update('Давайте заплатим 500 USD',{id:722}));
+  const forwarded=f.update(plan,{id:714});forwarded.message.forward_origin={type:'user'};
+  await onUpdate(f.env,forwarded);
+  await onUpdate(f.env,f.update('/future',{id:715}));
+  assert.equal(f.queue.length,0);assert.equal(f.ai.length,0);
+  f.db.prepare('INSERT INTO throttles VALUES(?,?)').run(group+':rare_event',now());
+  await onUpdate(f.env,f.update(plan,{id:716}));assert.equal(f.queue.length,0);
+  f.advance(4*3600); // 20:00 MSK.
+  await onUpdate(f.env,f.update(plan,{id:717}));assert.equal(f.queue.length,0);
+  f.advance(4*3600+1800);
+  await onUpdate(f.env,f.update(plan,{id:718}));assert.equal(f.queue.length,1);
+});
+
+test('future manual command replies to stored group message without random gate, but still shares cooldown',async t=>{
+  const f=futureFixture(t);Math.random.mock.mockImplementation(()=>0.99);
+  const target=f.update('Пять часов выбирали название',{id:730});
+  await onUpdate(f.env,target);assert.equal(f.queue.length,0);
+  const cmd=f.update('/future',{id:731});cmd.message.reply_to_message=target.message;
+  await onUpdate(f.env,cmd);
+  assert.equal(f.queue.length,1);assert.equal(f.queue[0].manual,true);
+  await runJob(f.env,f.queue[0]);assert.equal(f.sent.at(-1).reply_parameters.message_id,730);
+  const second=f.update('/future',{id:732});second.message.reply_to_message=target.message;
+  await onUpdate(f.env,second);assert.equal(f.queue.length,1);
+  f.advance(2*86400);
+  const third=f.update('/future',{id:733});third.message.reply_to_message=target.message;
+  await onUpdate(f.env,third);assert.equal(f.queue.length,2);
+  assert.notEqual(f.queue[0].id,f.queue[1].id);
+  await runJob(f.env,f.queue[1]);assert.equal(f.ai.length,2);
+});
+
+for(const mode of ['skip','flag','link','invalid-target','stale'])test('future stays silent on '+mode,async t=>{
+  const f=futureFixture(t);await onUpdate(f.env,f.update('Давайте сделаем следующую вещь',{id:750}));
+  const job=f.queue[0];assert.ok(job);
+  if(mode==='skip')f.futureText='SKIP';
+  if(mode==='flag')f.moderation.output.flagged=true;
+  if(mode==='link')f.futureText='https://example.invalid';
+  if(mode==='invalid-target')job.target='-1008';
+  if(mode==='stale')f.advance(301);
+  await runJob(f.env,job);
+  assert.equal(f.sent.length,0);
+  if(mode==='invalid-target'||mode==='stale')assert.equal(f.ai.length,0);
+});
+
+test('future releases only its own cooldown if another rare event wins reservation race',async t=>{
+  const f=futureFixture(t);
+  const original=f.env.DB.prepare;
+  f.env.DB.prepare=sql=>sql.includes('excluded.at-1800')
+    ?{bind:()=>({run:async()=>({meta:{changes:0}})})}:original(sql);
+  await onUpdate(f.env,f.update('Давайте сделаем новую вещь',{id:760}));
+  assert.equal(f.queue.length,0);
+  assert.equal(f.db.prepare('SELECT at FROM throttles WHERE scope=?').get(group+':future_last'),undefined);
+  f.env.DB.prepare=original;
+  await onUpdate(f.env,f.update('Давайте сделаем другую вещь',{id:761}));assert.equal(f.queue.length,1);
+});
+
+test('future manual command accepts a saved photo caption',async t=>{
+  const f=futureFixture(t);Math.random.mock.mockImplementation(()=>0.99);
+  const target=f.update('',{id:770});delete target.message.text;target.message.caption='Вот наш гениальный план';
+  await onUpdate(f.env,target);
+  const cmd=f.update('/future',{id:771});cmd.message.reply_to_message=target.message;
+  await onUpdate(f.env,cmd);assert.equal(f.queue.length,1);
+  await runJob(f.env,f.queue[0]);assert.equal(f.sent[0].reply_parameters.message_id,770);
+  assert.deepEqual(JSON.parse(f.ai[0].input),{text:'Вот наш гениальный план'});
 });
