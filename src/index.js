@@ -4,6 +4,7 @@ import {schedulePunisher, punisherReply, PUNISHER_TTL} from './punisher.js';
 import {addressed, hostReply, reaction, uploadPhoto} from './host.js';
 import {PERSONALITY} from '../prompts/host.js';
 import {WEEKLY, weeklyJob, weeklySummary} from './weekly.js';
+import {excludeDigests, forwardedOwnBot} from './summary-input.js';
 import {DAILY_PROMPT} from '../prompts/daily.js';
 import {REPLIES, pickReply} from '../prompts/replies.js';
 const DAY = 86400;
@@ -73,7 +74,7 @@ function safeAuthor(m) {
 }
 async function store(env,m) {
   const body=(m.text || m.caption || '').trim().slice(0,4096);
-  if (!body || !Number.isInteger(m.message_id) || !Number.isInteger(m.date) || m.date < now()-RETAIN) return;
+  if (forwardedOwnBot(m,username(env)) || !body || !Number.isInteger(m.message_id) || !Number.isInteger(m.date) || m.date < now()-RETAIN) return;
   await q(env, 'INSERT INTO messages(chat_id,message_id,sent_at,author,body,reply_to) VALUES(?,?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET body=excluded.body,author=excluded.author,reply_to=excluded.reply_to', groupId(env),m.message_id,m.date,safeAuthor(m),body,m.reply_to_message?.message_id??null).run();
 }
 async function enqueue(env,job,scope,cooldown) {
@@ -229,18 +230,18 @@ async function summarize(env, input, instructions=DAILY_PROMPT, format, maxToken
   if(!text)throw new Error('Empty model response');return text;
 }
 async function createSummary(env,job) {
-  const result=await q(env,'SELECT message_id,sent_at,author,body,reply_to FROM messages WHERE chat_id=? AND sent_at > ? AND sent_at <= ? ORDER BY sent_at DESC,message_id DESC LIMIT ?',job.group,job.end-DAY,job.end,MAX_ROWS).all();
+  const result=await q(env,`SELECT message_id,sent_at,author,body,reply_to FROM messages WHERE chat_id=? AND sent_at > ? AND sent_at <= ? AND ${excludeDigests} ORDER BY sent_at DESC,message_id DESC LIMIT ?`,job.group,job.end-DAY,job.end,MAX_ROWS).all();
   const rows=result.results||[];
   if(!rows.length)return {text:pickReply(REPLIES.noMessages),empty:true};
   // Fit the most recent text in a bounded context; keep implementation details out of Telegram.
   let input=[], chars=0;
   for(const row of rows.slice(0,MAX_ROWS)) {
-    const line=JSON.stringify({id:row.message_id,time:new Date((row.sent_at+10800)*1000).toISOString().slice(11,16),author:row.author,reply_to:row.reply_to,text:row.body});
+    const line=JSON.stringify({id:row.message_id,time:new Date((row.sent_at+10800)*1000).toISOString().slice(0,16).replace('T',' '),author:row.author,reply_to:row.reply_to,text:row.body});
     if(chars+line.length+1>MAX_INPUT_CHARS)break;
     input.push(line);chars+=line.length+1;
   }
   const instructions=await hostEnabled(env)?DAILY_PROMPT+'\n'+PERSONALITY:DAILY_PROMPT;
-  const text=await summarize(env,`Сообщения за последние 24 часа, время МСК.\n${input.reverse().join('\n')}`,instructions);
+  const text=await summarize(env,`Сообщения за последние 24 часа, дата и время МСК. Только новые события этого окна.\n${input.reverse().join('\n')}`,instructions);
   return {text:`Саммари за 24 часа\n\n${text.slice(0,6500)}`,empty:false};
 }
 async function targets(env,job) {
@@ -308,6 +309,7 @@ async function runJob(env,job){
     if(summary.empty && job.kind!=='manual')continue;
     try{
       if(job.kind==='host'||job.kind==='punisher'||job.kind==='future')await tg(env,'sendMessage',{chat_id:dest,text:summary.text,reply_parameters:{message_id:job.kind==='punisher'?summary.messageId:job.messageId,allow_sending_without_reply:false},link_preview_options:{is_disabled:true}});
+      else if(job.kind==='weekly')await tg(env,'sendMessage',{chat_id:dest,text:summary.text,entities:summary.entities,link_preview_options:{is_disabled:true}});
       else await send(env,dest,summary.text);
     }catch{failed=true;console.warn('Summary delivery failed');}
   }

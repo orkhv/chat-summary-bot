@@ -1,4 +1,5 @@
 import {PERSONALITY} from '../prompts/host.js';
+import {excludeDigests} from './summary-input.js';
 import {weeklyStats} from './host.js';
 import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const DAY = 86400;
@@ -16,7 +17,7 @@ async function sliceDay(env,group,start) {
     WITH ranked AS (
       SELECT message_id, row_number() OVER (ORDER BY sent_at,message_id) AS rn,
              count(*) OVER () AS total
-      FROM messages WHERE chat_id=? AND sent_at>=? AND sent_at<?
+      FROM messages WHERE chat_id=? AND sent_at>=? AND sent_at<? AND ${excludeDigests}
     )
     SELECT m.message_id,m.sent_at,m.author,m.body,m.reply_to,r.total
     FROM ranked r JOIN messages m ON m.chat_id=? AND m.message_id=r.message_id
@@ -39,7 +40,6 @@ export async function weeklySummary(env,job,summarize,host=false) {
     const day=await sliceDay(env,job.group,t);
     if(day){ days.push(day.text); }
   }
-  const title='Ранее в нашем сериале…\n'+msk(start)+' — '+msk(job.end)+' МСК';
   if(!days.length)return {text:'',empty:true};
   const schema='Данные чата в формате [id, дата и время МСК, автор, текст, ответ на id].\n';
   let input=schema+days.join('\n');
@@ -51,15 +51,42 @@ export async function weeklySummary(env,job,summarize,host=false) {
     input='Заметки по частям недели в хронологическом порядке.\n'+parts.join('\n');
   }
   const format={type:'json_schema',name:'weekly_digest',strict:true,schema:{
-    type:'object',additionalProperties:false,required:['recap','predictions'],
-    properties:{recap:{type:'string'},predictions:{type:'array',items:{type:'string'},minItems:2,maxItems:3}}
+    type:'object',additionalProperties:false,required:['sections','predictions'],
+    properties:{sections:{type:'array',minItems:1,maxItems:3,items:{type:'object',additionalProperties:false,required:['title','body'],properties:{title:{type:'string'},body:{type:'string'}}}},predictions:{type:'array',items:{type:'string'},minItems:2,maxItems:3}}
   }};
   const instructions=host ? WEEKLY_PROMPT+'\n'+PERSONALITY+
-    '\nЕсли есть за что, вплети в recap одно шуточное звание за конкретный добрый или смешной поступок. Не выдумывай достижения.' : WEEKLY_PROMPT;
-  const {recap,predictions}=JSON.parse(await summarize(env,input,instructions,format));
-  if(!recap?.trim() || !Array.isArray(predictions) || ![2,3].includes(predictions.length) ||
-    predictions.some(p=>!p.trim()))throw new Error('Invalid weekly digest');
-  const forecast='Прогноз на следующую неделю\nШутки ради, без гарантий.\n'+predictions.map(p=>'— '+p.trim()).join('\n');
+    '\nЕсли есть за что, вплети в один из сюжетов одно шуточное звание за конкретный добрый или смешной поступок. Не выдумывай достижения.' : WEEKLY_PROMPT;
+  const {sections,predictions}=JSON.parse(await summarize(env,input,instructions,format));
+  const nonempty=s=>typeof s==='string' && !!s.trim();
+  if(!Array.isArray(sections) || sections.length<1 || sections.length>3 ||
+    sections.some(s=>!nonempty(s?.title)||!nonempty(s?.body)) ||
+    !Array.isArray(predictions) || ![2,3].includes(predictions.length) ||
+    predictions.some(p=>!nonempty(p)))throw new Error('Invalid weekly digest');
   const stats=host ? await weeklyStats(env,job) : '';
-  return {text:[title,recap.trim(),stats,forecast].filter(Boolean).join('\n\n'),empty:false};
+  return formatWeekly(sections,predictions,stats);
+}
+
+// Fixed Telegram entities, not model-generated HTML/Markdown. Limit every field
+// so one post fits Telegram even when the model ignores its length instructions.
+export function formatWeekly(sections,predictions,stats='') {
+  const clean=(value,max)=>{
+    const line=value.trim().replace(/\s+/gu,' ');
+    // Slice in UTF-16 units with no dangling surrogate, matching entity offsets.
+    if(line.length<=max)return line;
+    return line.slice(0,max-1).replace(/[\uD800-\uDBFF]$/u,'')+'…';
+  };
+  let text='', entities=[];
+  const append=(value,type)=>{
+    if(type)entities.push({type,offset:text.length,length:value.length});
+    text+=value;
+  };
+  append('🗞 Воскресный дайджест','bold');
+  if(stats)append('\n'+stats);
+  for(const section of sections){
+    append('\n\n');append(clean(section.title,70),'bold');
+    append('\n'+clean(section.body,550));
+  }
+  append('\n\n');append('🔮 На следующей неделе','bold');
+  for(const prediction of predictions)append('\n• '+clean(prediction,180));
+  return {text,entities,empty:false};
 }
