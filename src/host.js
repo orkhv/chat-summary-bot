@@ -1,3 +1,4 @@
+import {excludeDigests} from './summary-input.js';
 import {HOST_PROMPT} from '../prompts/host.js';
 
 export function reaction(text) {
@@ -33,7 +34,7 @@ export async function weeklyStats(env, job) {
   const {total, replies, days} = await env.DB.prepare(`
     SELECT count(*) total, count(reply_to) replies,
            count(DISTINCT CAST((sent_at-?)/86400 AS INTEGER)) days
-    FROM messages WHERE chat_id=? AND sent_at>=? AND sent_at<?
+    FROM messages WHERE chat_id=? AND sent_at>=? AND sent_at<? AND ${excludeDigests}
   `).bind(job.end - 7*86400, job.group, job.end - 7*86400, job.end).first();
   const plural=(n,one,few,many)=>n%100>=11&&n%100<=14?many:n%10===1?one:n%10>=2&&n%10<=4?few:many;
   return `${total} ${plural(total,'сообщение','сообщения','сообщений')} · ${replies} ${plural(replies,'ответ','ответа','ответов')} · ${days}/7 активных суток`;

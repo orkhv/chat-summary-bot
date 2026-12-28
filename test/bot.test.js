@@ -109,6 +109,8 @@ test('Sunday noon MSK to noon MSK, group only, duplicate safe, forecast last',as
   assert.doesNotMatch(f.ai[0].input,/too-old|next-week|foreign/);
   assert.equal(f.ai[0].store,false);
   assert.equal(f.ai[0].instructions,WEEKLY_PROMPT);
+  assert.equal(f.ai[0].max_output_tokens,2400);
+  assert.match(f.sent[0].text,/2 сообщения · 0 ответов · 2\/7 активных суток/);
   assert.match(f.ai[0].instructions,/шуточных прогноза/);
   assert.deepEqual(f.sent.map(p=>p.chat_id),[group]);
   assert.match(f.sent[0].text,/Воскресный дайджест.*Поворот недели\nОбзор недели.*Еще одна история\nНеобычная деталь.*На следующей неделе.*• Шутка один\n• Шутка два$/s);
@@ -168,6 +170,9 @@ test('weekly statistics count distinct 24-hour slices, not distinct timestamps',
   const f=weekFixture(t);
   for(let day=0;day<7;day++)for(let i=0;i<60;i++)f.add(sunday-(7-day)*86400+i,'message');
   f.add(sunday,'next');f.add(sunday-7*86400-1,'old');f.add(sunday-1,'foreign','-55');
+  f.add(sunday-100,'Саммари за 24 часа\n\nold digest');
+  f.add(sunday-200,'🗞 Воскресный дайджест\n\nold weekly');
+  assert.equal(f.db.prepare('select typeof(?) t').get(sunday).t,'real');
   assert.equal(await weeklyStats(f.env,{group,end:sunday}),'420 сообщений · 0 ответов · 7/7 активных суток');
 });
 test('high volume spans all seven days, bounded calls and silent sampling',async t=>{

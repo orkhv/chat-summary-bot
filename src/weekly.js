@@ -56,13 +56,13 @@ export async function weeklySummary(env,job,summarize,host=false) {
   }};
   const instructions=host ? WEEKLY_PROMPT+'\n'+PERSONALITY+
     '\nЕсли есть за что, вплети в один из сюжетов одно шуточное звание за конкретный добрый или смешной поступок. Не выдумывай достижения.' : WEEKLY_PROMPT;
-  const {sections,predictions}=JSON.parse(await summarize(env,input,instructions,format));
+  const {sections,predictions}=JSON.parse(await summarize(env,input,instructions,format,2400));
   const nonempty=s=>typeof s==='string' && !!s.trim();
   if(!Array.isArray(sections) || sections.length<1 || sections.length>3 ||
     sections.some(s=>!nonempty(s?.title)||!nonempty(s?.body)) ||
     !Array.isArray(predictions) || ![2,3].includes(predictions.length) ||
     predictions.some(p=>!nonempty(p)))throw new Error('Invalid weekly digest');
-  const stats=host ? await weeklyStats(env,job) : '';
+  const stats=await weeklyStats(env,job);
   return formatWeekly(sections,predictions,stats);
 }
 
