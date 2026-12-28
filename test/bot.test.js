@@ -7,6 +7,8 @@ import {DAILY_PROMPT} from '../prompts/daily.js';
 import {SUMMON_PROMPT} from '../prompts/summon.js';
 import {FUTURE_PROMPT} from '../prompts/future.js';
 import {REPLIES} from '../prompts/replies.js';
+import {formatWeekly} from '../src/weekly.js';
+import {weeklyStats} from '../src/host.js';
 import {WEEKLY_PROMPT, WEEKLY_NOTES_PROMPT} from '../prompts/weekly.js';
 const now=()=>Math.floor(Date.now()/1000);
 const group='-9001', recipient='9002';
@@ -14,7 +16,7 @@ const migration=fs.readFileSync(new URL('../migrations/0001_init.sql',import.met
 function fixture(t){
  const db=new DatabaseSync(':memory:');db.exec(migration);const queue=[],sent=[],ai=[];let member='member';let fail=false;
  const env={GROUP_CHAT_ID:group,RECIPIENT_ID:recipient,BOT_USERNAME:'digest_test_bot',TELEGRAM_BOT_TOKEN:'test-token',OPENAI_API_KEY:'fake-key',WEBHOOK_SECRET:'fake-secret',DB:{prepare(sql){return {bind(...args){const stmt=db.prepare(sql);return {first:async()=>stmt.get(...args),all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:{changes:Number(stmt.run(...args).changes)}})}}}},batch:async(list)=>Promise.all(list.map(s=>s.run()))},JOBS:{send:async(x)=>queue.push(x)}};
- t.mock.method(globalThis,'fetch',async(url,req)=>{const p=JSON.parse(req.body);if(url.includes('openai.com')){ai.push(p);return fail?new Response('{}',{status:429}):Response.json({output:[{content:[{type:'output_text',text:p.text?.format?.name==='weekly_digest'?JSON.stringify({recap:'Обзор недели',predictions:['Шутка один','Шутка два']}):'Обсудили поездку.'}]}]});}if(url.endsWith('/getChatMember'))return Response.json({ok:true,result:{status:String(p.user_id)===recipient?member:'administrator'}});if(url.endsWith('/sendMessage')){sent.push(p);return Response.json({ok:true,result:{message_id:1}});}throw Error('Unexpected mocked call');});
+ t.mock.method(globalThis,'fetch',async(url,req)=>{const p=JSON.parse(req.body);if(url.includes('openai.com')){ai.push(p);return fail?new Response('{}',{status:429}):Response.json({output:[{content:[{type:'output_text',text:p.text?.format?.name==='weekly_digest'?JSON.stringify({sections:[{title:'Поворот недели',body:'Обзор недели'},{title:'Еще одна история',body:'Необычная деталь'}],predictions:['Шутка один','Шутка два']}):'Обсудили поездку.'}]}]});}if(url.endsWith('/getChatMember'))return Response.json({ok:true,result:{status:String(p.user_id)===recipient?member:'administrator'}});if(url.endsWith('/sendMessage')){sent.push(p);return Response.json({ok:true,result:{message_id:1}});}throw Error('Unexpected mocked call');});
  const update=(text,opts={})=>({update_id:opts.id??1,[opts.edited?'edited_message':'message']:{message_id:opts.id??1,date:opts.date??now()-1,chat:{type:opts.private?'private':'supergroup',id:opts.chat??(opts.private?recipient:group)},from:{id:opts.user??(opts.private?recipient:123),first_name:'Тест',is_bot:opts.bot??false},text}});
  return {db,env,queue,sent,ai,update,setMember:x=>member=x,setFail:x=>fail=x};
 }
@@ -107,9 +109,14 @@ test('Sunday noon MSK to noon MSK, group only, duplicate safe, forecast last',as
   assert.doesNotMatch(f.ai[0].input,/too-old|next-week|foreign/);
   assert.equal(f.ai[0].store,false);
   assert.equal(f.ai[0].instructions,WEEKLY_PROMPT);
+  assert.equal(f.ai[0].max_output_tokens,2400);
+  assert.match(f.sent[0].text,/2 сообщения · 0 ответов · 2\/7 активных суток/);
   assert.match(f.ai[0].instructions,/шуточных прогноза/);
   assert.deepEqual(f.sent.map(p=>p.chat_id),[group]);
-  assert.match(f.sent[0].text,/Ранее в нашем сериале.*12-20 12:00.*12-27 12:00.*Прогноз на следующую неделю.*— Шутка один\n— Шутка два$/s);
+  assert.match(f.sent[0].text,/Воскресный дайджест.*Поворот недели\nОбзор недели.*Еще одна история\nНеобычная деталь.*На следующей неделе.*• Шутка один\n• Шутка два$/s);
+  assert.doesNotMatch(f.sent[0].text,/12:00|Шутки ради|без гарантий/);
+  const bold=f.sent[0].entities.filter(e=>e.type==='bold').map(e=>f.sent[0].text.slice(e.offset,e.offset+e.length));
+  assert.deepEqual(bold,['🗞 Воскресный дайджест','Поворот недели','Еще одна история','🔮 На следующей неделе']);
 });
 test('weekly, private daily and manual requests stay separate',async t=>{
   const f=weekFixture(t);
@@ -128,6 +135,45 @@ test('weekly, private daily and manual requests stay separate',async t=>{
     assert.equal(r.text,undefined);assert.doesNotMatch(r.instructions,/прогноза/);
     assert.doesNotMatch(r.input,/older/);
   }
+});
+test('daily excludes previous digests, including reposted weekly digests and bot messages',async t=>{
+  const f=weekFixture(t);
+  f.add(sunday-4*86400,'old-original');
+  f.add(sunday-86400-1,'outside-window');
+  f.add(sunday-60,'Саммари за 24 часа\n\nprevious-daily');
+  f.add(sunday-50,'Ранее в нашем сериале…\n2026-12-20 12:00 — 2026-12-27 12:00 МСК\n\nprevious-weekly');
+  f.add(sunday-40,'🗞 Воскресный дайджест\n\nprevious-new-weekly');
+  await onUpdate(f.env,f.update('bot-output',{id:601,bot:true}));
+  const forwarded=f.update('forwarded bot fragment',{id:602});
+  forwarded.message.forward_origin={type:'user',sender_user:{is_bot:true,username:'digest_test_bot'}};
+  await onUpdate(f.env,forwarded);
+  f.add(sunday-20,'new discussion');
+  await trigger(f);await runJob(f.env,f.queue.shift());
+  await onUpdate(f.env,f.update('/summary',{id:603}));await runJob(f.env,f.queue.shift());
+  assert.match(f.ai[1].input,/new discussion/);
+  assert.doesNotMatch(f.ai[1].input,/old-original|outside-window|previous-|bot-output|forwarded bot fragment/);
+  assert.doesNotMatch(f.ai[0].input,/previous-|bot-output|forwarded bot fragment/);
+  assert.match(f.ai[0].input,/old-original/);
+  assert.match(f.ai[1].input,/2026-12-27 11:59/);
+});
+test('weekly formatting stays one message with safe UTF-16 entities even for long output',()=>{
+  const sections=Array.from({length:3},()=>({title:'я'.repeat(68)+'😀'+'<b>extra</b>',body:'👋'.repeat(400)}));
+  const {text,entities}=formatWeekly(sections,['<script>test</script>','x'.repeat(500),'😀'.repeat(200)]);
+  assert.ok(text.length<3800);
+  assert.equal(entities.length,5);
+  assert.ok(entities.every(e=>e.type==='bold'&&e.offset+e.length<=text.length));
+  assert.equal(text.slice(entities[1].offset,entities[1].offset+entities[1].length),'я'.repeat(68)+'…');
+  assert.ok(text.isWellFormed());
+  assert.match(text,/<script>test<\/script>/);
+});
+test('weekly statistics count distinct 24-hour slices, not distinct timestamps',async t=>{
+  const f=weekFixture(t);
+  for(let day=0;day<7;day++)for(let i=0;i<60;i++)f.add(sunday-(7-day)*86400+i,'message');
+  f.add(sunday,'next');f.add(sunday-7*86400-1,'old');f.add(sunday-1,'foreign','-55');
+  f.add(sunday-100,'Саммари за 24 часа\n\nold digest');
+  f.add(sunday-200,'🗞 Воскресный дайджест\n\nold weekly');
+  assert.equal(f.db.prepare('select typeof(?) t').get(sunday).t,'real');
+  assert.equal(await weeklyStats(f.env,{group,end:sunday}),'420 сообщений · 0 ответов · 7/7 активных суток');
 });
 test('high volume spans all seven days, bounded calls and silent sampling',async t=>{
   const f=weekFixture(t);
@@ -339,7 +385,7 @@ test('host awards stay in the existing weekly post, without another model call',
   assert.equal(f.ai.length,1);
   assert.match(f.ai[0].instructions,/шуточное звание/);
   assert.equal(f.sent.length,2);
-  assert.match(f.sent[1].text,/сообщений: 2, из них ответов: 0.*Прогноз/s);
+  assert.match(f.sent[1].text,/2 сообщения · 0 ответов · 1\/7 активных суток.*На следующей неделе/s);
   await onUpdate(f.env,f.update('/summary',{id:33}));await runJob(f.env,f.queue.shift());
   assert.match(f.ai[1].instructions,/тамада/);
 });
